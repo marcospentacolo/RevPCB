@@ -7,7 +7,9 @@ conexión. Todo se exporta a KiCad.
 
 Funciona en **Windows, Linux y macOS** (Python + Qt 6). Interfaz en español.
 
-![Esquemático](docs/img/4_esquematico.jpg)
+![Esquemático reconstruido a partir de las fotos de la placa](docs/img/4_esquematico.jpg)
+
+<sub>El esquemático del ejemplo armado con RevPCB, verificado contra la placa y listo para abrir en KiCad.</sub>
 
 ---
 
@@ -21,14 +23,19 @@ Funciona en **Windows, Linux y macOS** (Python + Qt 6). Interfaz en español.
 | **4 · Esquemático** | Cada componente con su símbolo de KiCad (o un bloque genérico de N patitas). Las **líneas violetas** muestran lo que falta unir según la placa; los errores (nodos distintos unidos) se marcan en rojo. Cables, etiquetas, alimentaciones automáticas, asignación de pines símbolo ↔ placa (ej. orden E-B-C de un transistor). Manejo como KiCad: zoom en el mouse, selección con Shift/Ctrl o recuadro, mover, girar, espejar, copiar y pegar. Exporta un proyecto de **KiCad** (`.kicad_sch`), PDF, PNG y SVG. |
 
 <table><tr>
-<td><img src="docs/img/1_imagenes.jpg" alt="Etapa 1"></td>
-<td><img src="docs/img/1b_alinear.jpg" alt="Alinear caras"></td>
+<td><img src="docs/img/2_componentes.jpg" alt="Componentes y nodos, lado a lado"><br><sub><b>2 · Componentes y nodos</b>: las dos caras lado a lado, con cada pin en su nodo.</sub></td>
+<td><img src="docs/img/2b_capas.jpg" alt="Transparencia y capas"><br><sub><b>Transparencia y capas</b>: las dos caras mezcladas, con la lista de capas para ver u ocultar cada cosa.</sub></td>
 </tr><tr>
-<td><img src="docs/img/2_componentes.jpg" alt="Etapa 2"></td>
-<td><img src="docs/img/3_netlist.jpg" alt="Etapa 3"></td>
+<td><img src="docs/img/1b_alinear.jpg" alt="Alinear caras"><br><sub><b>1 · Alinear caras</b>: los mismos puntos marcados en las dos fotos.</sub></td>
+<td><img src="docs/img/1c_superponer.jpg" alt="Caras superpuestas"><br><sub><b>Resultado</b>: las dos caras superpuestas y alineadas: las pistas de abajo coinciden con los pines.</sub></td>
+</tr><tr>
+<td><img src="docs/img/1_imagenes.jpg" alt="Etapa 1"><br><sub><b>1 · Imágenes</b>: encuadre y ajustes de color, nitidez y ruido.</sub></td>
+<td><img src="docs/img/3_netlist.jpg" alt="Etapa 3"><br><sub><b>3 · Netlist</b>: nodos, revisión y exportación a KiCad y otros formatos.</sub></td>
 </tr></table>
 
-Hay un proyecto de ejemplo en [`ejemplo/ejemplo_doble_faz.rpcb`](ejemplo/) (y sus dos fotos).
+Las capturas son del ejemplo [`ejemplo/FrontPanel_ejemplo.rpcb`](ejemplo/) (un panel frontal con 3 LEDs, un pulsador
+y un conector), que incluye también el esquemático exportado a KiCad (`FrontPanel_ejemplo.kicad_pro`).
+Hay otro ejemplo más grande en `ejemplo/ejemplo_doble_faz.rpcb`, con sus dos fotos.
 
 ---
 
@@ -162,7 +169,7 @@ revpcb/
   kicad_symbols.zip     35 bibliotecas de KiCad incluidas (ver THIRD_PARTY_NOTICES.md)
 tools/                  pruebas automáticas y utilidades (run_tests.py, pack_kicad.py…)
 packaging/linux/        acceso para el menú y tipo de archivo .rpcb
-ejemplo/                proyecto de ejemplo
+ejemplo/                proyectos de ejemplo (FrontPanel con su esquemático de KiCad)
 RevPCB.spec             receta de PyInstaller (Windows / Linux / macOS)
 Makefile, build.ps1     tareas de compilación
 ```

@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "RevPCB")(type "KiCad")(uri "${KIPRJMOD}/FrontPanel_ejemplo-revpcb.kicad_sym")(options "")(descr "Bloques genéricos de RevPCB"))
+)
