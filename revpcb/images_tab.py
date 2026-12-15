@@ -861,6 +861,9 @@ class ImagesTab(QWidget):
         self.align_box.setVisible(aln)
         self.b_cmp.setEnabled(not geo and not ovl and not aln)
         if aln:
+            # placas muy alargadas: una cara arriba de la otra en vez de lado a lado, así se ven más grandes
+            w, h = self.app.board_size()
+            self.align_box.setOrientation(Qt.Vertical if w > 1.6 * h else Qt.Horizontal)
             self.update_align()
             self.hint.setText("<b>Alinear caras:</b> hacé clic en un punto que se vea en las dos caras (un agujero, un "
                               "pad pasante, una esquina) en la superior y después el mismo en la inferior; repetí "

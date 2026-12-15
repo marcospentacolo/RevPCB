@@ -26,18 +26,28 @@ Funciona en **Windows, Linux y macOS** (Python + Qt 6). Interfaz en español.
 <td><img src="docs/img/2_componentes.jpg" alt="Componentes y nodos, lado a lado"><br><sub><b>2 · Componentes y nodos</b>: las dos caras lado a lado, con cada pin en su nodo.</sub></td>
 <td><img src="docs/img/2b_capas.jpg" alt="Transparencia y capas"><br><sub><b>Transparencia y capas</b>: las dos caras mezcladas, con la lista de capas para ver u ocultar cada cosa.</sub></td>
 </tr><tr>
-<td><img src="docs/img/1b_alinear.jpg" alt="Alinear caras"><br><sub><b>1 · Alinear caras</b>: los mismos puntos marcados en las dos fotos.</sub></td>
-<td><img src="docs/img/1c_superponer.jpg" alt="Caras superpuestas"><br><sub><b>Resultado</b>: las dos caras superpuestas y alineadas: las pistas de abajo coinciden con los pines.</sub></td>
-</tr><tr>
 <td><img src="docs/img/1_imagenes.jpg" alt="Etapa 1"><br><sub><b>1 · Imágenes</b>: encuadre y ajustes de color, nitidez y ruido.</sub></td>
 <td><img src="docs/img/3_netlist.jpg" alt="Etapa 3"><br><sub><b>3 · Netlist</b>: nodos, revisión y exportación a KiCad y otros formatos.</sub></td>
 </tr></table>
 
 Las capturas son del ejemplo [`ejemplo/FrontPanel_ejemplo.rpcb`](ejemplo/) (un panel frontal con 3 LEDs, un pulsador
 y un conector), que incluye también el esquemático exportado a KiCad (`FrontPanel_ejemplo.kicad_pro`).
-Hay otros dos ejemplos: `ejemplo/PlacaT_ejemploAlin.rpcb`, una placa en T bastante compleja con las dos caras
-ya alineadas con 6 pares de puntos (abrilo y mirá «Alinear caras» y «Superponer caras»), y
-`ejemplo/ejemplo_doble_faz.rpcb`, con sus dos fotos.
+Hay otro ejemplo más en `ejemplo/ejemplo_doble_faz.rpcb`, con sus dos fotos.
+
+### Alinear las dos caras: una placa T-CON de TV
+
+Con fotos sacadas a mano, cada cara queda con distinto tamaño, giro y perspectiva. Marcando **los mismos puntos en
+las dos caras** (agujeros, pads pasantes, esquinas) RevPCB corrige la cara inferior para que calce exactamente sobre
+la superior: con 3 puntos ajusta posición, tamaño y giro; con 4 o más, también la perspectiva.
+
+<img src="docs/img/5_placaT_alinear.jpg" alt="Puntos de alineación en las dos caras de la placa T">
+
+Superponiendo las dos caras al 50 % se ve la diferencia:
+
+<p align="center"><img src="docs/img/5d_placaT_antes_despues.jpg" width="780" alt="Antes y después de alinear"></p>
+
+Es el ejemplo [`ejemplo/PlacaT_ejemploAlin.rpcb`](ejemplo/): una placa larga y densa, alineada con 6 pares de
+puntos y un error de medio píxel. Abrilo y mirá «Alinear caras» y «Superponer caras» (moviendo la «Mezcla»).
 
 ---
 
@@ -49,7 +59,7 @@ En la página del repositorio → **Releases** están los ejecutables de cada ve
 |---|---|---|
 | Windows 10/11 (64 bits) | `RevPCB-x.y.z-windows-x86_64.zip` | Descomprimir y abrir `RevPCB.exe`. Si SmartScreen avisa: «Más información» → «Ejecutar de todas formas». |
 | Linux x86_64 | `RevPCB-x.y.z-linux-x86_64.tar.gz` | `tar xzf RevPCB-*.tar.gz && ./RevPCB` (si falta alguna biblioteca de Qt, ver [Linux](#linux)). |
-| macOS (Apple Silicon / Intel) | `RevPCB-x.y.z-macos-arm64.zip` / `-x86_64.zip` | Descomprimir, mover `RevPCB.app` a Aplicaciones. La primera vez: clic derecho → «Abrir» (no está firmada por Apple), o `xattr -dr com.apple.quarantine /Applications/RevPCB.app`. |
+| macOS (Apple Silicon / Intel) | `RevPCB-x.y.z-macos-arm64.zip` / `-x86_64.zip` | Descomprimir y mover `RevPCB.app` a Aplicaciones. No está firmada por Apple: la primera vez macOS la bloquea. Abrila una vez, andá a *Ajustes del Sistema → Privacidad y seguridad* y tocá «Abrir igualmente» (en macOS 14 o anterior alcanza con clic derecho → «Abrir»). O en la Terminal: `xattr -dr com.apple.quarantine /Applications/RevPCB.app`. |
 
 > El ejecutable de un solo archivo tarda unos segundos en abrir la primera vez (se descomprime solo).
 
@@ -138,16 +148,22 @@ También se puede instalar como paquete: `pip install .` y abrirlo con el comand
 
 ## Compilación automática en GitHub
 
-El flujo [`.github/workflows/build.yml`](.github/workflows/build.yml) corre las pruebas y compila en
-**Linux, Windows, macOS Apple Silicon y macOS Intel** en cada `push`. Los ejecutables quedan en la pestaña
-**Actions** (sección *Artifacts* de cada ejecución).
+El flujo [`.github/workflows/build.yml`](.github/workflows/build.yml) corre las pruebas, compila y
+**abre el ejecutable compilado con los ejemplos** para comprobar que arranca:
+
+- en cada `push`: **Linux y Windows**;
+- al publicar una versión (etiqueta `v…`) o a mano desde *Actions → Compilar → Run workflow*: además
+  **macOS Apple Silicon y macOS Intel** (las Mac de GitHub suelen estar ocupadas, por eso no van en cada `push`).
+
+Los ejecutables quedan en la pestaña **Actions** (sección *Artifacts* de cada ejecución). Si una Mac falla porque
+GitHub no consiguió máquina («The job was not acquired by Runner»), alcanza con *Re-run failed jobs*.
 
 Para publicar una versión con descargas en **Releases**:
 
 ```bash
 # cambiar __version__ en revpcb/__init__.py, hacer commit, y:
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 ---

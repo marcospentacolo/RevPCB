@@ -620,6 +620,50 @@ def main():
                       "QGroupBox::title{subcontrol-origin:margin; left:6px; padding:0 3px;}")
     win = MainWindow()
     win.show()
+    if os.environ.get("REVPCB_SMOKE"):
+        smoke_test(app, win)
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith(EXT):
         win.open_project(sys.argv[1])
     sys.exit(app.exec())
+
+
+def smoke_test(app, win):
+    """Prueba del ejecutable ya compilado (la usa la compilación automática): abre el proyecto, recorre las
+    cuatro etapas y sale. Código de salida 0 = bien; el resultado queda también en REVPCB_SMOKE (si es un archivo)."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox as MB
+
+    # sin ventanas que esperen un clic
+    for name in ("critical", "warning", "information", "question"):
+        setattr(MB, name, staticmethod(lambda *a, **k: MB.StandardButton.Ok))
+    steps = []
+
+    def finish():
+        m = app.activeModalWidget()
+        if m is not None:           # un diálogo que quedó abierto = algo salió mal
+            steps.append(f"dialogo abierto: {m.windowTitle()!r}")
+            m.close()
+        try:
+            for i in range(win.tabs.count()):
+                win.tabs.setCurrentIndex(i)
+                app.processEvents()
+            p = win.project or {}
+            steps.append(f"version {__version__}")
+            steps.append(f"componentes {len(p.get('components', []))}")
+            steps.append(f"nodos {len(p.get('nets', []))}")
+            steps.append(f"simbolos {len(p.get('schematic', {}).get('placed', {}))}")
+            fotos = [s for s in ("top", "bottom") if win.processed(s) is not None]
+            steps.append(f"fotos {len(fotos)}")
+            ok = bool(win.path) and bool(fotos)
+        except Exception as e:      # noqa: BLE001
+            steps.append(f"error {e!r}")
+            ok = False
+        steps.append("OK" if ok else "FALLA")
+        out = os.environ["REVPCB_SMOKE"]
+        if out not in ("1", "true"):
+            with open(out, "w", encoding="utf-8") as f:
+                f.write("\n".join(steps) + "\n")
+        print(" | ".join(steps), flush=True)
+        app.exit(0 if ok else 3)
+
+    QTimer.singleShot(4000, finish)
