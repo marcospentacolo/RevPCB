@@ -1,0 +1,13 @@
+# Fin de línea LF en el repositorio; los scripts de shell y el Makefile siempre LF, los de PowerShell CRLF
+* text=auto eol=lf
+Makefile text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=crlf
+
+# binarios
+*.rpcb binary
+*.zip binary
+*.ico binary
+*.icns binary
+*.png binary
+*.jpg binary

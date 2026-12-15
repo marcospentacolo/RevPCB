@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=RevPCB
+GenericName=Ingeniería inversa de placas
+GenericName[en]=PCB reverse engineering
+Comment=Relevar placas de circuito: fotos, componentes, nodos, netlist y esquemático para KiCad
+Comment[en]=Reverse engineer printed circuit boards: photos, parts, nets, netlist and KiCad schematic
+Exec=revpcb %f
+Icon=revpcb
+Terminal=false
+Categories=Development;Electronics;Engineering;Qt;
+Keywords=PCB;KiCad;netlist;schematic;esquemático;electrónica;
+MimeType=application/x-revpcb;
+StartupWMClass=revpcb

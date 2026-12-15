@@ -1,0 +1,5 @@
+# Para usar RevPCB desde el código fuente (python rev_pcb.py)
+PySide6>=6.6
+# «headless»: sin la interfaz Qt propia de OpenCV, que en Linux choca con la de PySide6
+opencv-python-headless>=4.8
+numpy>=1.24

@@ -1,0 +1,24 @@
+# entorno y compilación
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+build.log
+
+# archivos temporales de la app y de pruebas
+*.rpcb.tmp
+test-output/
+
+# descargas de trabajo (no forman parte del programa)
+kicad_dl/
+kicad_src/
+tools/fetch_kicad.ps1
+
+# sistema / editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
