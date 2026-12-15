@@ -35,7 +35,9 @@ Funciona en **Windows, Linux y macOS** (Python + Qt 6). Interfaz en español.
 
 Las capturas son del ejemplo [`ejemplo/FrontPanel_ejemplo.rpcb`](ejemplo/) (un panel frontal con 3 LEDs, un pulsador
 y un conector), que incluye también el esquemático exportado a KiCad (`FrontPanel_ejemplo.kicad_pro`).
-Hay otro ejemplo más grande en `ejemplo/ejemplo_doble_faz.rpcb`, con sus dos fotos.
+Hay otros dos ejemplos: `ejemplo/PlacaT_ejemploAlin.rpcb`, una placa en T bastante compleja con las dos caras
+ya alineadas con 6 pares de puntos (abrilo y mirá «Alinear caras» y «Superponer caras»), y
+`ejemplo/ejemplo_doble_faz.rpcb`, con sus dos fotos.
 
 ---
 

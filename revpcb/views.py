@@ -60,7 +60,10 @@ class ZoomView(QGraphicsView):
 
     def start_pan(self, e):
         self._pan = e.position()
-        self.viewport().setCursor(Qt.ClosedHandCursor)
+        vp = self.viewport()
+        # recordar el cursor de la herramienta (cruz, etc.) para devolverlo al soltar
+        self._pan_cursor = vp.cursor() if vp.testAttribute(Qt.WA_SetCursor) else None
+        vp.setCursor(Qt.ClosedHandCursor)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MiddleButton:
@@ -80,7 +83,11 @@ class ZoomView(QGraphicsView):
     def mouseReleaseEvent(self, e):
         if self._pan is not None:
             self._pan = None
-            self.viewport().unsetCursor()
+            cur = getattr(self, "_pan_cursor", None)
+            if cur is not None:
+                self.viewport().setCursor(cur)
+            else:
+                self.viewport().unsetCursor()
             self.after_pan()
             return
         super().mouseReleaseEvent(e)
