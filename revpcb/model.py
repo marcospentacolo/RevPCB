@@ -25,6 +25,8 @@ PACKAGES = ["0402", "0603", "0805", "1206", "2512", "MELF", "SOD-123", "SMA", "S
 
 # tipo de componente: (nombre, prefijo, plantilla, cantidad de pines, símbolo KiCad "Biblioteca:Símbolo")
 # símbolo "" = bloque genérico de N patitas; {n} = cantidad de pines con 2 dígitos
+VIA = "Vía"          # pasa una pista de una cara a la otra: lleva su nodo, pero no va al esquemático
+CONN_MATRIX = "Matriz de conectores N × M"   # en el programa es una matriz; en KiCad, una tira con todos los pines
 _K = [
     ("Pasivos", [
         ("Resistencia", "R", "two", 2, "Device:R"),
@@ -90,8 +92,7 @@ _K = [
         ("Oscilador encapsulado", "X", "dual", 4, ""),
     ]),
     ("Electromecánicos y conexión", [
-        ("Conector 1 fila", "J", "sip", 4, "Connector_Generic:Conn_01x{n}"),
-        ("Conector 2 filas", "J", "header2", 10, "Connector_Generic:Conn_02x{h}_Odd_Even"),
+        (CONN_MATRIX, "J", "matrix", 10, "Connector_Generic:Conn_01x{n}"),
         ("Bornera", "J", "sip", 2, "Connector:Screw_Terminal_01x{n}"),
         ("Jack de alimentación", "J", "three", 3, "Connector:Barrel_Jack_Switch"),
         ("Conector USB", "J", "sip", 5, "Connector:USB_B_Micro"),
@@ -108,13 +109,19 @@ _K = [
         ("Display 7 segmentos", "U", "dual", 10, ""),
         ("Puente / jumper", "JP", "two", 2, "Jumper:Jumper_2_Open"),
         ("Punto de prueba", "TP", "sip", 1, "Connector:TestPoint"),
+        (VIA, "VIA", "sip", 1, ""),
         ("Otro", "X", "sip", 2, ""),
     ]),
 ]
-KINDS = [k for _, items in _K for k in items]
+# tipos de versiones anteriores: se siguen leyendo (proyectos viejos), pero ya no aparecen en la lista
+LEGACY_KINDS = [("Conector (matriz N × M)", "J", "matrix", 10, "Connector_Generic:Conn_01x{n}"),
+                ("Conector 1 fila", "J", "sip", 4, "Connector_Generic:Conn_01x{n}"),
+                ("Conector 2 filas", "J", "header2", 10, "Connector_Generic:Conn_02x{h}_Odd_Even")]
+KINDS = [k for _, items in _K for k in items] + LEGACY_KINDS
 KIND_GROUPS = [(cat, [k[0] for k in items]) for cat, items in _K]
 
 TEMPLATES = [
+    ("free", "Pines libres: los marco uno por uno con clics"),
     ("two", "2 pines (resistencia, capacitor, diodo…)"),
     ("three", "3 pines en línea (TO-92, TO-220, regulador)"),
     ("sot23", "SOT-23 (1 y 2 abajo, 3 arriba)"),
@@ -123,7 +130,7 @@ TEMPLATES = [
     ("dual", "2 filas — DIP / SOIC / TSSOP (en U)"),
     ("quad", "4 lados — QFP / QFN / PLCC"),
     ("grid", "Grilla filas × columnas (BGA: A1, A2…)"),
-    ("free", "Pines libres: los marco uno por uno con clics"),
+    ("matrix", "Matriz N × M de conectores (filas × columnas)"),
 ]
 
 
@@ -302,6 +309,12 @@ def template_pins(kind, n, pitch, span, cols=4):
             out.append((str(k), s, ((m - 1) / 2 - i) * pitch)); k += 1
         for i in range(n - 3 * m):   # arriba, de derecha a izquierda
             out.append((str(k), ((m - 1) / 2 - i) * pitch, -s)); k += 1
+    elif kind == "matrix":            # filas × columnas, numerada por filas
+        cols = max(1, cols)
+        rows = max(1, math.ceil(n / cols))
+        for i in range(n):
+            r, c = i // cols, i % cols
+            out.append((str(i + 1), (c - (cols - 1) / 2) * pitch, (r - (rows - 1) / 2) * span))
     elif kind == "grid":
         cols = max(1, cols)
         rows = max(1, math.ceil(n / cols))
@@ -344,26 +357,35 @@ def comp_center(c):
     return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
 
 
-def rotate_component(c, deg=90):
-    cx, cy = comp_center(c)
+def rotate_component(c, deg=90, center=None):
+    cx, cy = center if center is not None else comp_center(c)
     a = math.radians(deg)
     ca, sa = math.cos(a), math.sin(a)
     for q in c["pins"]:
         dx, dy = q["x"] - cx, q["y"] - cy
         q["x"], q["y"] = cx + dx * ca - dy * sa, cy + dx * sa + dy * ca
+    c["angle"] = (c.get("angle", 0.0) + deg) % 360
 
 
 def scale_component(c, f):
     cx, cy = comp_center(c)
     for q in c["pins"]:
         q["x"], q["y"] = cx + (q["x"] - cx) * f, cy + (q["y"] - cy) * f
+        if q.get("pad"):
+            q["pad"] = [q["pad"][0] * f, q["pad"][1] * f, q["pad"][2]]
     c["pin_size"] = max(1.0, c["pin_size"] * f)
+    if c.get("gen"):
+        from .packages import scale_gen
+        c["gen"] = scale_gen(c["gen"], f)
 
 
-def mirror_component(c):
-    cx, _ = comp_center(c)
+def mirror_component(c, cx=None):
+    if cx is None:
+        cx, _ = comp_center(c)
     for q in c["pins"]:
         q["x"] = 2 * cx - q["x"]
+    c["angle"] = (-c.get("angle", 0.0)) % 360
+    c["mirror"] = not c.get("mirror", False)
 
 
 def clone_component(p, c, dx=40, dy=40):
@@ -377,8 +399,7 @@ def clone_component(p, c, dx=40, dy=40):
         ids[q["id"]] = new
         q["id"] = new
         q["x"] += dx
-        q["y"] += dy
-        q["net"] = ""
+        q["y"] += dy          # los nodos se conservan (se borran con «Limpiar pines»)
     d["pinmap"] = {k: ids.get(v, "") for k, v in (d.get("pinmap") or {}).items()}
     return d
 
@@ -552,6 +573,10 @@ def check(p):
     return out
 
 
+def is_via(c):
+    return c.get("kind") == VIA
+
+
 def sorted_components(p):
     return sorted(p["components"], key=lambda c: natural_key(c["ref"]))
 
@@ -664,6 +689,8 @@ def export_json(p):
 def export_bom(p):
     groups = {}
     for c in sorted_components(p):
+        if is_via(c):              # las vías no son piezas
+            continue
         key = (c["name"], c["value"], c["package"])
         groups.setdefault(key, []).append(c["ref"])
     f = io.StringIO()

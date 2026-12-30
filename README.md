@@ -18,7 +18,7 @@ Funciona en **Windows, Linux y macOS** (Python + Qt 6). Interfaz en español.
 | Etapa | |
 |---|---|
 | **1 · Imágenes** | Carga la foto de cada cara, la endereza (detección automática del borde, 4 esquinas a mano o recorte), y la mejora: brillo, contraste, gamma, saturación, temperatura, nitidez, contraste local, filtros de ruido, canales, umbral adaptativo. **Alinea las dos caras** marcando 3 o más puntos iguales en cada una (3 puntos: posición, tamaño y giro; 4 o más: también perspectiva). Superposición con transparencia regulable. |
-| **2 · Componentes y nodos** | 76 tipos de componentes con plantillas de pines (2 pines, DIP, SOIC, QFP, TO-92, TO-220, conectores, relés…) o pines libres. TH / SMD superior / SMD inferior. Asignás nodos haciendo clic en los pines (GND, VCC, Nodo-1…). Vistas: una cara, lado a lado, transparencia con miniaturas. Calibración de escala, puntos de quiebre en las conexiones y **capas** para ver u ocultar fotos, componentes por montaje o por tipo, pines, nodos, referencias y conexiones. |
+| **2 · Componentes y nodos** | 76 tipos de componentes y unos **180 encapsulados genéricos con sus pads y cuerpo** (chips 0201–2512, MELF, SOD, SMA/B/C, tántalos, electrolíticos, axiales, TO-92/220/247, SOT-23/89/223, DPAK, DIP, SOIC, TSSOP, QFP hasta 256 pines, QFN, PLCC, BGA, tiras, **matrices de conectores N × M** (con paso X / Y, pads y forma ajustables), vías, JST, borneras…) o pines libres. **«+ Componente»** abre una ventana aparte que recuerda lo último usado, y las medidas quedan en una ventanita flotante sobre la foto; la **rueda ajusta a ojo** el paso, la separación o el tamaño de los pines sobre la foto, también en componentes ya puestos. **Calibración de la escala con un encapsulado estándar** (calzando pads y cuerpo) (o midiendo dos puntos). Selección múltiple, recuadro, mover en grupo, copiar y pegar. TH / SMD superior / SMD inferior. Asignás nodos haciendo clic en los pines. Vistas: una cara, lado a lado, transparencia con miniaturas. Puntos de quiebre en las conexiones y **capas** para ver u ocultar cada cosa. |
 | **3 · Netlist** | Avisos (pines sin nodo, nodos de una sola conexión…) y exportación a KiCad, Protel, SPICE, CSV, texto y JSON, más la lista de materiales. |
 | **4 · Esquemático** | Cada componente con su símbolo de KiCad (o un bloque genérico de N patitas). Las **líneas violetas** muestran lo que falta unir según la placa; los errores (nodos distintos unidos) se marcan en rojo. Cables, etiquetas, alimentaciones automáticas, asignación de pines símbolo ↔ placa (ej. orden E-B-C de un transistor). Manejo como KiCad: zoom en el mouse, selección con Shift/Ctrl o recuadro, mover, girar, espejar, copiar y pegar. Exporta un proyecto de **KiCad** (`.kicad_sch`), PDF, PNG y SVG. |
 
@@ -47,7 +47,7 @@ Superponiendo las dos caras al 50 % se ve la diferencia:
 <p align="center"><img src="docs/img/5d_placaT_antes_despues.jpg" width="780" alt="Antes y después de alinear"></p>
 
 Es el ejemplo [`ejemplo/PlacaT_ejemploAlin.rpcb`](ejemplo/): una placa larga y densa, alineada con 6 pares de
-puntos y un error de medio píxel. Abrilo y mirá «Alinear caras» y «Superponer caras» (moviendo la «Mezcla»).
+puntos y un error de medio píxel. Abrilo y mirá «Alinear» y «Superponer» (moviendo la «Mezcla»).
 
 ---
 

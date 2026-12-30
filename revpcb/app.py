@@ -6,7 +6,7 @@ import sys
 import time
 import zipfile
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QTabWidget)
 
@@ -116,7 +116,13 @@ class MainWindow(QMainWindow):
         self.processor = Processor(self)
         self.setWindowTitle(APP)
         self.setWindowIcon(QIcon(resource("revpcb.ico")))
-        self.resize(1500, 920)
+        # que entre en la pantalla (con la escala de Windows al 125 % o más, 1500 × 920 no entra)
+        scr = QApplication.primaryScreen()
+        av = scr.availableGeometry() if scr else None
+        if av is not None:
+            self.resize(min(1500, av.width() - 40), min(920, av.height() - 60))
+        else:
+            self.resize(1500, 920)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -167,12 +173,58 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_redo)
         m.addSeparator()
         m.addAction(act("Nombre del relevamiento…", self.edit_title))
+        self.view_menu = self.menuBar().addMenu("&Vista")
+        self.view_menu.aboutToShow.connect(self.fill_view_menu)
+        QTimer.singleShot(0, self.restore_blocks)
         m = self.menuBar().addMenu("Ay&uda")
         m.addAction(act("Cómo usarlo", self.show_help, "F1"))
         m.addAction(act("Acerca de", lambda: QMessageBox.about(
             self, APP, f"<b>{APP} {__version__}</b><br>Ingeniería inversa y relevamiento de circuitos impresos."
                        "<br><br>Módulos: imágenes · componentes y nodos · netlist · esquemático"
                        "<br><br>Símbolos: bibliotecas oficiales de KiCad (CC-BY-SA 4.0 con excepción de uso libre en diseños).")))
+
+    # ------------------------------------------------------------ menú «Vista»
+    def blocks(self):
+        """(clave, texto, ¿visible?, función para cambiarlo) de cada bloque que se puede ocultar."""
+        bt, it = self.board_tab, self.images_tab
+        out = [("board/" + k, f"Componentes y nodos: {txt}", lambda k=k: bt.block_visible(k),
+                lambda on, k=k: bt.set_block(k, on)) for k, txt in bt.BLOCKS]
+        out += [("images/left", "Imágenes: columna izquierda", lambda: it.left_col.isVisibleTo(it),
+                 it.left_col.setVisible),
+                ("images/right", "Imágenes: columna derecha", lambda: it.right_col.isVisibleTo(it),
+                 it.right_col.setVisible),
+                ("statusbar", "Barra de estado (abajo)", lambda: self.statusBar().isVisibleTo(self),
+                 self.statusBar().setVisible)]
+        return out
+
+    def fill_view_menu(self):
+        m = self.view_menu
+        m.clear()
+        m.addSection("Mostrar")
+        for key, txt, vis, setter in self.blocks():
+            a = m.addAction(txt)
+            a.setCheckable(True)
+            a.setChecked(bool(vis()))
+            a.toggled.connect(lambda on, key=key, setter=setter: self.set_block(key, setter, on))
+        m.addSeparator()
+        m.addAction("Mostrar todo", self.show_all_blocks)
+
+    def set_block(self, key, setter, on):
+        setter(on)
+        QSettings().setValue(f"view/{key}", bool(on))
+
+    def show_all_blocks(self):
+        for key, _, vis, setter in self.blocks():
+            if not vis():
+                self.set_block(key, setter, True)
+
+    def restore_blocks(self):
+        """Lo que se había ocultado con «Vista» queda oculto al volver a abrir."""
+        st = QSettings()
+        for key, _, vis, setter in self.blocks():
+            v = st.value(f"view/{key}")
+            if v is not None and str(v).lower() in ("false", "0"):
+                setter(False)
 
     # ------------------------------------------------------------ estado
     def status(self, text, ms=5000):
@@ -194,6 +246,9 @@ class MainWindow(QMainWindow):
         if self.px_per_mm():
             txt += f" ({self.px_per_mm():.1f} px/mm)"
         self.st_info.setText(txt)
+        bt = getattr(self, "board_tab", None)
+        if bt is not None and hasattr(bt, "calib_btn"):
+            bt.update_calib_btn()
 
     def push_undo(self, state=None):
         self.undo_stack.append(state if state is not None else json.dumps(self.project))
@@ -209,17 +264,23 @@ class MainWindow(QMainWindow):
             self.push_undo()
         self.last_touch = now
 
+    def restore(self, state):
+        """Vuelve a un estado guardado, pero la escala calibrada queda (no se deshace: es de todo el proyecto)."""
+        ppm = self.project["board"].get("ppm")
+        self.project = json.loads(state)
+        if ppm:
+            self.project["board"]["ppm"] = ppm
+        self.after_restore()
+
     def undo(self):
         if self.undo_stack:
             self.redo_stack.append(json.dumps(self.project))
-            self.project = json.loads(self.undo_stack.pop())
-            self.after_restore()
+            self.restore(self.undo_stack.pop())
 
     def redo(self):
         if self.redo_stack:
             self.undo_stack.append(json.dumps(self.project))
-            self.project = json.loads(self.redo_stack.pop())
-            self.after_restore()
+            self.restore(self.redo_stack.pop())
 
     def after_restore(self):
         self.last_touch = 0
@@ -545,18 +606,59 @@ class MainWindow(QMainWindow):
             "<h3>1 · Imágenes</h3>"
             "Cargá la foto de la cara superior (y la inferior si es doble faz). Enderezala con «Detectar la placa» "
             "o marcando las 4 esquinas; si sabés el tamaño real en mm, cargalo. Ajustá brillo, contraste, "
-            "saturación, nitidez y ruido hasta ver bien pistas y serigrafía. Para doble faz, «Alinear caras»: marcá "
+            "saturación, nitidez y ruido hasta ver bien pistas y serigrafía. Para doble faz, «Alinear»: marcá "
             "3 o más puntos iguales (agujeros, pads pasantes) en la superior y los mismos en la inferior; la "
             "inferior se ajusta sola en tamaño, posición y giro (con 4 o más puntos, también en perspectiva)."
             "<h3>2 · Componentes y nodos</h3>"
-            "«+ Componente» (A) crea el componente con sus pines (2 pines, DIP, SOIC, QFP, conectores…) y lo "
-            "ubicás con un clic; después podés arrastrar cada pin para que coincida. «Pines libres» (P) marca los "
-            "pines uno por uno. Cada componente puede ser TH (se ve en las dos caras) o SMD de una cara."
-            "<br>Para los nodos usá la herramienta «Asignar nodos» (N): elegí o creá un nodo (Ctrl+N crea Nodo-1, "
-            "Nodo-2…) y hacé clic en cada pin que lo forma. Shift+clic quita, Alt+clic toma el nodo de un pin. "
-            "Las líneas finas muestran qué pines ya están unidos. Vistas: 1 superior, 2 inferior, 3 lado a lado, "
-            "4 transparencia. En la pestaña «Capas» (a la izquierda) mostrás u ocultás fotos, componentes por montaje "
-            "o por tipo, pines, números, nodos, referencias y conexiones (doble clic en un tipo: ver solo ese)."
+            "<b>Escala</b>: «Calibrar ▾ → Con un encapsulado estándar» (Shift+K) pone un encapsulado de referencia "
+            "(1206, SOT-23, LED 5 mm, SOIC-8, TO-220…) sobre las fotos: no es un componente ni agrega nada, y "
+            "mientras calibrás se oculta todo lo demás. Primero andá hasta la zona (rueda: zoom, arrastrar: mover "
+            "la vista) y hacé clic sobre uno igual para dejarla ahí; después marcá ◉ Escala (o Giro) en la "
+            "ventanita y ajustala con la rueda (Ctrl+rueda: escala, Shift+rueda o R: giro) hasta que calcen los "
+            "pads y el cuerpo (en amarillo, con sus medidas). Arrastrándola la movés. «Calibrar» o Enter fija "
+            "los px/mm de toda la placa. También se puede midiendo "
+            "una distancia conocida con dos clics (K).<br>"
+            "<b>Colocar</b>: «+ Componente» (A) abre una ventana aparte con lo último que usaste (tipo, datos, "
+            "encapsulado y disposición) y, sobre la foto, una ventanita flotante con las medidas, que se "
+            "arrastra desde su título. La ventana se puede cerrar y seguir colocando («Tipo y encapsulado…» la "
+            "vuelve a abrir). Andá hasta donde va (rueda: zoom, botón del medio o derecho: mover la vista) y "
+            "hacé clic: queda quieto para ajustarlo. Marcá ◉ lo que quieras cambiar (cantidad de pines, paso, "
+            "separación o distancia entre lados, tamaño y largo del pad, ancho del cuerpo, todo junto o el giro) "
+            "y ajustalo con la rueda hasta que calce en la foto; arrastrándolo lo movés y arrastrando en vacío "
+            "movés la vista. Enter, «Colocar» o doble clic lo agrega y sigue con otro igual (Esc lo suelta); "
+            "Shift+clic agrega directo, para los repetidos. El tipo «Matriz de conectores N × M» (en conectores) es la "
+            "cuadrícula de agujeros o pads de una ficha (filas × columnas, numerada por filas o por columnas) y "
+            "arranca con la última que usaste: se calza con ◉ en filas, columnas, paso en X, paso en Y, tamaño y "
+            "forma del pad; en KiCad sale como una tira con todos los pines. La «Vía» (VIA1, VIA2…) es como un punto de prueba pero aparte: un anillo con el agujero en el medio, "
+            "lleva su nodo y no va al esquemático ni a la lista de materiales. Para un componente irregular, "
+            "elegí la disposición «Pines libres» (por ejemplo con el tipo «Otro») y marcá los pines uno por uno "
+            "con clics (Enter termina). Hay unos 180 encapsulados genéricos con pads y cuerpo (chips, MELF, SOD, SMA, electrolíticos, "
+            "axiales, TO-92/220/247, SOT, DPAK, DIP, SOIC, TSSOP, QFP hasta 256 pines, QFN, PLCC, BGA, tiras, "
+            "matrices N × M, JST, borneras…) o disposiciones a mano. Marcá ◉ un valor (paso, separación, tamaño "
+            "del pin, cantidad…) y ajustalo con la rueda sobre la foto mientras lo movés; Ctrl+rueda cambia la "
+            "escala y Shift+rueda o R lo giran (o «Giro» en grados). En «Pines libres» se recuerda el tamaño del pin. "
+            "Con un componente ya puesto, clic derecho → «Dimensiones (E)» vuelve a abrir la ventanita de medidas para corregirlo en vivo, sin "
+            "perder los nodos. Lo seleccionado: R lo gira 90°, Shift+rueda de a 5° y «Girar…» los grados que "
+            "quieras.<br><b>Selección</b>: Shift+clic agrega, Ctrl+clic agrega o saca, arrastrar en vacío "
+            "hace un recuadro (→ lo que entra completo, ← lo que toca); arrastrá para mover el grupo, Ctrl+C / "
+            "Ctrl+V / Ctrl+D copian, pegan (siguiendo al mouse, Shift+clic sigue pegando) y duplican: los pegados "
+            "salen con referencias nuevas y conservan los nodos; «Limpiar pines ▾» borra de una vez los nodos y/o "
+            "los nombres de los pines de lo seleccionado. Botón del medio o derecho arrastrando: mover la vista. "
+            "Cada componente puede ser TH (se ve en las dos caras) o SMD de una cara."
+            "<br>Para los nodos: hacé clic en uno de la lista «Nodos» (o creá uno con «Nuevo» o Ctrl+N, que crea "
+            "Nodo-1, Nodo-2…) y después clic en cada pin que lo forma; Esc o clic derecho en la placa vuelve a "
+            "seleccionar. Shift+clic quita, Alt+clic toma el nodo de un pin. "
+            "Las líneas finas muestran qué pines ya están unidos. Vistas: 1 «Sup.» (superior), 2 «Inf.» (inferior), "
+            "3 «Par» (lado a lado), 4 «Transparencia» (pasando el mouse por la barrita se ven los porcentajes de la "
+            "mezcla). Las miniaturas de la derecha se esconden arrastrando su divisor hasta el borde y vuelven con "
+            "«◀». F: ver toda la placa. En la pestaña «Capas» (a la izquierda) mostrás u ocultás fotos, componentes "
+            "por montaje o por tipo, pines, números, nodos en pines, referencias, conexiones y el «Símbolo» que se "
+            "dibuja dentro del cuerpo de resistencias, capacitores, inductores, diodos, LEDs, transistores, MOSFET y "
+            "pulsadores (en los de 4 patas, 1-4 es un lado y 2-3 el otro) "
+            "(doble clic en un tipo: ver solo ese). Con el menú «Vista» de arriba mostrás u ocultás cada bloque "
+            "(barra de herramientas, listas, miniaturas, componente seleccionado, nodos, columnas de Imágenes, barra "
+            "de estado); lo que ocultes queda así al volver a abrir. La escala calibrada es de todo el proyecto: "
+            "no se pierde al deshacer."
             "<h3>3 · Netlist</h3>"
             "Revisá los avisos (pines sin nodo, nodos con una sola conexión…) y exportá a KiCad, Protel, SPICE, "
             "CSV, texto o JSON, y la lista de materiales."
@@ -619,7 +721,7 @@ def main():
                       "QGroupBox{font-weight:bold; margin-top:8px;} "
                       "QGroupBox::title{subcontrol-origin:margin; left:6px; padding:0 3px;}")
     win = MainWindow()
-    win.show()
+    win.showMaximized()
     if os.environ.get("REVPCB_SMOKE"):
         smoke_test(app, win)
     if len(sys.argv) > 1 and sys.argv[1].lower().endswith(EXT):

@@ -607,21 +607,29 @@ class ImagesTab(QWidget):
         gl.addWidget(self.align_lbl)
         ll.addWidget(g)
         ll.addStretch(1)
-        left.setMinimumWidth(270)
-        left.setMaximumWidth(340)
-        split.addWidget(left)
+        left_scroll = QScrollArea()          # con poca pantalla, la columna se desplaza en vez de agrandar la ventana
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QScrollArea.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(240)
+        left_scroll.setMaximumWidth(360)
+        split.addWidget(left_scroll)
+        self.left_col = left_scroll
 
         # ---- centro
         center = QWidget()
         cl = QVBoxLayout(center)
         cl.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
-        self.b_geo = QPushButton("Foto original (encuadre)")
+        self.b_geo = QPushButton("Encuadre")
+        self.b_geo.setToolTip("Foto original, para marcar el encuadre")
         self.b_res = QPushButton("Resultado")
-        self.b_ovl = QPushButton("Superponer caras")
+        self.b_ovl = QPushButton("Superponer")
         self.b_ovl.setToolTip("Ver una cara sobre la otra (ya alineadas) con la transparencia que elijas")
-        self.b_cmp = QPushButton("◐ Mantener para ver el original")
-        self.b_align = QPushButton("Alinear caras")
+        self.b_cmp = QPushButton("◐ Original")
+        self.b_cmp.setToolTip("Mantené apretado para ver la foto original")
+        self.b_align = QPushButton("Alinear")
         self.b_align.setToolTip("Las dos caras lado a lado para marcar puntos iguales y alinearlas")
         for b in (self.b_geo, self.b_res, self.b_ovl, self.b_align):
             b.setCheckable(True)
@@ -631,7 +639,8 @@ class ImagesTab(QWidget):
         grp.addButton(self.b_ovl)
         grp.addButton(self.b_align)
         self.b_res.setChecked(True)
-        self.b_fit = QPushButton("Ajustar a la ventana")
+        self.b_fit = QPushButton("Ajustar")
+        self.b_fit.setToolTip("Ver la foto entera en la ventana")
         bar.addWidget(self.b_geo)
         bar.addWidget(self.b_res)
         bar.addWidget(self.b_ovl)
@@ -728,8 +737,9 @@ class ImagesTab(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(right)
-        scroll.setMinimumWidth(360)
+        scroll.setMinimumWidth(260)
         split.addWidget(scroll)
+        self.right_col = scroll
         split.setStretchFactor(1, 1)
         split.setSizes([300, 900, 380])
 
@@ -869,7 +879,7 @@ class ImagesTab(QWidget):
                               "pad pasante, una esquina) en la superior y después el mismo en la inferior; repetí "
                               "con 3 o más puntos bien separados, en el mismo orden (los colores y números indican "
                               "los pares). Arrastrá un punto para ajustarlo (sale una lupa) · clic derecho lo borra · "
-                              "arrastrar en vacío o rueda: mover y zoom. Después mirá «Superponer caras».")
+                              "arrastrar en vacío o rueda: mover y zoom. Después mirá «Superponer».")
             return
         if ovl:
             self.update_overlay()

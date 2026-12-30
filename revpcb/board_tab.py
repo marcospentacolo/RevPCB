@@ -3,18 +3,21 @@ import copy
 import json
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QKeySequence, QPainter,
-                           QPainterPath, QPen, QPixmap, QPolygonF)
+                           QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDialog,
-                               QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGraphicsItem,
+                               QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGraphicsItem, QGridLayout,
                                QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem, QGraphicsScene, QGraphicsView,
                                QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSlider,
-                               QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
+                               QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import model as M
+from . import packages as P
+from . import body_symbols
+from .place_panel import PlacePanel, default_gen
 from .views import ZoomView
 
 
@@ -48,6 +51,8 @@ class PinItem(QGraphicsItem):
         super().__init__()
         self.tab, self.comp, self.pin, self.first = tab, comp, pin, first
         self.r = max(2.0, comp["pin_size"] / 2)
+        self.pad = pin.get("pad")                 # [ancho, alto, forma] en el marco del componente
+        self.ang = comp.get("angle", 0.0)
         self.setPos(pin["x"], pin["y"])
         self.setZValue(6)
         self.setAcceptHoverEvents(True)
@@ -73,8 +78,23 @@ class PinItem(QGraphicsItem):
         self.net_font.setPixelSize(max(1, int(round(self.th))))
         self.net_w = QFontMetricsF(self.net_font).horizontalAdvance(q["net"]) + self.th * 0.7 if q["net"] else 0
 
+    def pad_path(self, grow=1.0):
+        w, h, s = self.pad
+        w, h = w * grow, h * grow
+        path = QPainterPath()
+        rect = QRectF(-w / 2, -h / 2, w, h)
+        if s == "round" and not self.first:
+            path.addEllipse(rect)
+        elif s in ("round", "oval") and not self.first:
+            path.addRoundedRect(rect, min(w, h) / 2, min(w, h) / 2)
+        else:
+            path.addRect(rect)
+        return QTransform().rotate(self.ang).map(path)
+
     def boundingRect(self):
         r = self.r * 1.6
+        if self.pad:
+            r = max(r, math.hypot(self.pad[0], self.pad[1]) / 2 * 1.15)
         rect = QRectF(-r, -r, 2 * r, 2 * r)
         if self.net_w:   # nombre del nodo debajo (o arriba si la vista está espejada)
             h = self.r * 1.1 + self.th * 1.4
@@ -85,6 +105,8 @@ class PinItem(QGraphicsItem):
         p = QPainterPath()
         r = self.r * 1.15
         p.addEllipse(QPointF(0, 0), r, r)
+        if self.pad:
+            p = p.united(self.pad_path(1.1))
         return p
 
     def paint(self, painter, option, widget=None):
@@ -107,10 +129,19 @@ class PinItem(QGraphicsItem):
             pen.setStyle(Qt.DashLine)
         painter.setPen(pen)
         painter.setBrush(fill)
-        if self.first:
+        if self.pad:
+            pen.setWidthF(max(0.4, min(self.pad[0], self.pad[1]) * 0.1))
+            painter.setPen(pen)
+            painter.drawPath(self.pad_path())
+        elif self.first:
             painter.drawRect(QRectF(-r, -r, 2 * r, 2 * r))
         else:
             painter.drawEllipse(QPointF(0, 0), r, r)
+        if M.is_via(self.comp):          # vía: anillo con el agujero en el medio
+            hr = (min(self.pad[0], self.pad[1]) / 2 if self.pad else r) * 0.45
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(20, 20, 20, 230))
+            painter.drawEllipse(QPointF(0, 0), hr, hr)
         if t.highlight_net and net == t.highlight_net:
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor("#FFEB3B"), r * 0.28))
@@ -175,6 +206,30 @@ class LabelItem(QGraphicsItem):
         painter.drawText(self.rect, Qt.AlignCenter, self.text)
 
 
+class SymbolItem(QGraphicsItem):
+    """El símbolo de referencia (capa «Símbolo»), por encima de los pads: en los SMD chicos los pads tapan el cuerpo."""
+
+    def __init__(self, comp_item):
+        super().__init__(comp_item)
+        self.ci = comp_item
+        self.setZValue(7)
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+
+    def boundingRect(self):
+        return self.ci.boundingRect()
+
+    def paint(self, painter, option, widget=None):
+        ci, t = self.ci, self.ci.tab
+        if not ci.ghost and not shown_on(ci.comp["side"], view_face(widget)):
+            return
+        if not t.layer("symbol") or (ci.ghost and t.place_calib):
+            return
+        col = QColor(M.SIDE_COLOR[ci.comp["side"]]).lighter(135)
+        col.setAlpha(225)
+        body_symbols.draw(painter, ci, col)
+
+
 class ComponentItem(QGraphicsItem):
     def __init__(self, tab, comp, ghost=False):
         super().__init__()
@@ -188,6 +243,7 @@ class ComponentItem(QGraphicsItem):
         txt = comp["ref"] + (f"  {comp['value'] or comp['name']}" if (comp["value"] or comp["name"]) else "")
         self.label = LabelItem(txt, M.SIDE_COLOR[comp["side"]], self)
         self.net_labels = []
+        self.symbol = SymbolItem(self)
         self.update_geometry()
         if ghost:
             self.setOpacity(0.6)
@@ -198,13 +254,46 @@ class ComponentItem(QGraphicsItem):
         xs = [q["x"] for q in self.comp["pins"]]
         ys = [q["y"] for q in self.comp["pins"]]
         pad = self.comp["pin_size"] * 0.95
+        for q in self.comp["pins"]:
+            if q.get("pad"):
+                pad = max(pad, max(q["pad"][0], q["pad"][1]) * 0.6)
         return QRectF(min(xs) - pad, min(ys) - pad, max(xs) - min(xs) + 2 * pad, max(ys) - min(ys) + 2 * pad)
+
+    def body_path(self):
+        """Contorno del cuerpo del encapsulado (si se creó desde un encapsulado con cuerpo)."""
+        c = self.comp
+        g = c.get("gen")
+        if not g or not g.get("body"):
+            return None
+        br = P.body_rect(g, P.template_local(g))
+        o = P.frame(c)
+        if not br or o is None:
+            return None
+        cx, cy, w, h, shape = br
+        path = QPainterPath()
+        rect = QRectF(cx - w / 2, cy - h / 2, w, h)
+        if shape == "round":
+            path.addEllipse(rect)
+        else:
+            path.addRect(rect)
+        tr = QTransform()
+        tr.translate(o[0], o[1])
+        tr.rotate(c.get("angle", 0.0))
+        if c.get("mirror"):
+            tr.scale(-1, 1)
+        return tr.map(path)
 
     def update_geometry(self):
         self.prepareGeometryChange()
         self.rect = self.body()
+        self.bpath = self.body_path()
+        if self.bpath is not None:
+            self.rect = self.rect.united(self.bpath.boundingRect())
         for pi in self.pins:
             pi.setPos(pi.pin["x"], pi.pin["y"])
+        if getattr(self, "symbol", None) is not None:
+            self.symbol.prepareGeometryChange()
+            self.symbol.update()
         self.label.setPos(self.rect.left(), self.rect.top())
 
     def boundingRect(self):
@@ -220,8 +309,12 @@ class ComponentItem(QGraphicsItem):
         face = view_face(widget)
         if not self.ghost and not shown_on(self.comp["side"], face):
             return
+        self.paint_body(painter, face)          # el símbolo lo pinta SymbolItem, encima de los pads
+
+    def paint_body(self, painter, face):
+        t = self.tab
         col = QColor(M.SIDE_COLOR[self.comp["side"]])
-        sel = t.sel_comp == self.comp["id"]
+        sel = t.is_sel(self.comp["id"]) and not self.ghost
         if not self.ghost and not sel and not t.layer("bodies"):
             return
         pen = QPen(col, 2.6 if sel else 1.4)
@@ -232,6 +325,32 @@ class ComponentItem(QGraphicsItem):
         fill = QColor(col)
         fill.setAlpha(55 if sel else 18)
         painter.setBrush(fill)
+        if self.bpath is not None and self.ghost and (t.place_calib or (t.tool == "place" and t.ghost_placed)):
+            # calibrando: el cuerpo bien a la vista, para calzarlo sobre el de la foto (no sólo los pads)
+            pen = QPen(QColor("#FFEB3B"), 2.0)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            fill = QColor("#FFEB3B")
+            fill.setAlpha(38)
+            painter.setBrush(fill)
+            painter.drawPath(self.bpath)
+            br = self.bpath.boundingRect()
+            pen.setWidthF(1.0)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            c = br.center()
+            painter.drawLine(QPointF(br.left(), c.y()), QPointF(br.right(), c.y()))
+            painter.drawLine(QPointF(c.x(), br.top()), QPointF(c.x(), br.bottom()))
+            return
+        if self.bpath is not None:
+            painter.drawPath(self.bpath)
+            if sel:      # el recuadro de selección alrededor de pads y cuerpo
+                p2 = QPen(col, 1.2, Qt.DashLine)
+                p2.setCosmetic(True)
+                painter.setPen(p2)
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(self.rect)
+            return
         r = min(self.rect.width(), self.rect.height()) * 0.12
         painter.drawRoundedRect(self.rect, r, r)
 
@@ -267,10 +386,23 @@ class BoardView(ZoomView):
                         p.update_text_size()
         self.tab.on_view_moved(self)
 
+    def enterEvent(self, e):
+        # venías de la ventana «Colocar componente»: el teclado (R, Esc, Enter…) vuelve a la placa
+        pan = getattr(self.tab, "panel", None)
+        if not self.mini and pan is not None and pan.win.isActiveWindow():
+            self.window().activateWindow()
+            self.setFocus()
+        super().enterEvent(e)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self.mini:
             self.fit(self.tab.board_rect())
+        pan = getattr(self.tab, "panel", None)
+        if pan is not None and pan.isVisible() and pan.float.parentWidget() is self:
+            pan.place_float()
+        if getattr(self.tab, "view", None) is self:
+            self.tab.update_minis_btn()
 
     def drawBackground(self, painter, rect):
         t = self.tab
@@ -351,28 +483,43 @@ class BoardView(ZoomView):
             self.start_pan(e)
             return
         pos = self.mapToScene(e.position().toPoint())
-        pin, comp = self.hit(e.position())
-        gpos = e.globalPosition().toPoint()
         if e.button() == Qt.RightButton:
-            if t.tool == "free":
-                t.finish_free()
-            elif t.tool in ("place", "calib"):
-                t.set_tool("select")
-            elif pin:
-                t.pin_menu(pin.comp, pin.pin, gpos)
-            elif t.route_hit(pos, self.zoom, self.face):
-                t.route_menu(pos, gpos, self.zoom, self.face)
-            elif comp:
-                t.select(comp.comp["id"])
-                t.comp_menu(comp.comp, gpos, pos)
-            else:
-                t.empty_menu(pos, gpos)
+            # arrastrar con el botón derecho mueve la vista; soltarlo sin mover abre el menú
+            self._rpress = (e.position(), pos, e.globalPosition().toPoint())
             return
         if e.button() != Qt.LeftButton:
             return
+        pin, comp = self.hit(e.position())
         mods = e.modifiers()
+        shift, ctrl = bool(mods & Qt.ShiftModifier), bool(mods & Qt.ControlModifier)
+        if t.tool == "calibpkg":
+            if not t.calib_placed:          # el primer clic deja la referencia ahí
+                t.calib_pos = QPointF(pos)
+                t.calib_placed = True
+                t.move_calib_ref()
+                t.update_hint()
+                return
+            it = t.calib_item
+            on_ref = it is not None and it.rect.adjusted(-3, -3, 3, 3).contains(pos)
+            # sobre la referencia: arrastrarla · en vacío: arrastrar mueve la vista, un clic la trae acá
+            self.drag = {"kind": "calibref" if on_ref else "calibpan", "start": pos, "vstart": e.position(),
+                         "moved": False, "orig": QPointF(t.calib_pos)}
+            return
         if t.tool == "place":
-            t.place_at(pos, keep=bool(mods & Qt.ShiftModifier))
+            if shift:                       # Shift+clic: ubicar directo y seguir con otro igual
+                t.ghost_placed = False
+                t.place_at(pos, keep=True)
+                return
+            if not t.ghost_placed:          # clic: queda ahí para ajustarlo; Enter / «Colocar» lo agrega
+                t.drop_ghost(pos)
+                return
+            it = t.ghost
+            on_it = it is not None and it.rect.adjusted(-3, -3, 3, 3).contains(pos)
+            self.drag = {"kind": "ghostmove" if on_it else "ghostpan", "start": pos, "vstart": e.position(),
+                         "moved": False, "orig": QPointF(t.ghost_pos)}
+            return
+        if t.tool == "paste":
+            t.paste_at(pos, keep=shift)
             return
         if t.tool == "free":
             t.add_free_pin(pos)
@@ -384,9 +531,9 @@ class BoardView(ZoomView):
             if pin:
                 if mods & Qt.AltModifier:
                     t.pick_net(pin.pin)
-                elif mods & Qt.ShiftModifier:
+                elif shift:
                     t.assign_net(pin.comp, pin.pin, "")
-                elif mods & Qt.ControlModifier:
+                elif ctrl:
                     t.set_highlight(pin.pin["net"] or None)
                 else:
                     t.assign_current(pin.comp, pin.pin)
@@ -394,35 +541,74 @@ class BoardView(ZoomView):
             self.start_pan(e)
             return
         # herramienta seleccionar / mover
-        if pin:
+        if comp and (shift or ctrl):          # Shift agrega · Ctrl agrega o saca
+            cid = comp.comp["id"]
+            if ctrl:
+                t.toggle_sel(cid)
+            else:
+                t.add_sel(cid)
+            return
+        if pin and not t.is_sel(pin.comp["id"]) or pin and len(t.sel_ids) <= 1:
             t.select(pin.comp["id"], pin.pin["id"])
             self.drag = {"kind": "pin", "items": [pin], "start": pos, "vstart": e.position(),
                          "orig": [(pin.pin["x"], pin.pin["y"])], "before": json.dumps(t.project), "moved": False,
                          "comp": pin.parentItem()}
             return
-        hit = t.route_hit(pos, self.zoom, self.face)
-        if hit:   # arrastrar un punto de quiebre o crear uno nuevo arrastrando la línea
+        hit = t.route_hit(pos, self.zoom, self.face) if not pin else None
+        if hit and not comp:   # arrastrar un punto de quiebre o crear uno nuevo arrastrando la línea
             kind, key, idx = hit
             self.drag = {"kind": "bend" if kind == "bend" else "newbend", "key": key, "idx": idx, "start": pos,
                          "vstart": e.position(), "before": json.dumps(t.project), "moved": False}
             return
-        if comp:
-            t.select(comp.comp["id"])
-            self.drag = {"kind": "comp", "comp": comp, "start": pos, "vstart": e.position(),
-                         "orig": [(q["x"], q["y"]) for q in comp.comp["pins"]], "before": json.dumps(t.project),
+        if comp or pin:
+            cid = (comp or pin.parentItem()).comp["id"]
+            if not t.is_sel(cid):
+                t.select(cid)
+            else:
+                t.set_primary(cid)
+            group = [t.items[i] for i in t.sel_ids if i in t.items]
+            self.drag = {"kind": "comp", "start": pos, "vstart": e.position(), "before": json.dumps(t.project),
+                         "group": [(it, [(q["x"], q["y"]) for q in it.comp["pins"]]) for it in group],
                          "moved": False}
             return
-        t.select(None)
-        self.start_pan(e)
+        if hit:
+            kind, key, idx = hit
+            self.drag = {"kind": "bend" if kind == "bend" else "newbend", "key": key, "idx": idx, "start": pos,
+                         "vstart": e.position(), "before": json.dumps(t.project), "moved": False}
+            return
+        # lugar vacío: recuadro de selección (→ lo que entra completo · ← lo que toca)
+        self.drag = {"kind": "box", "start": pos, "vstart": e.position(), "shift": shift, "ctrl": ctrl,
+                     "moved": False}
 
     def mouseMoveEvent(self, e):
         t = self.tab
         pos = self.mapToScene(e.position().toPoint())
+        rp = getattr(self, "_rpress", None)
+        if rp is not None and e.buttons() & Qt.RightButton:
+            if (e.position() - rp[0]).manhattanLength() > 5:
+                self._rpress = None
+                self.start_pan(e)
+            return
         if self.drag:
             d = self.drag
             if not d["moved"] and (e.position() - d["vstart"]).manhattanLength() < 4:
                 return
             d["moved"] = True
+            if d["kind"] in ("calibpan", "ghostpan"):
+                self.drag = None
+                self.start_pan(e)
+                return
+            if d["kind"] == "ghostmove":
+                t.ghost_pos = d["orig"] + (pos - d["start"])
+                t.move_ghost(t.ghost_pos)
+                return
+            if d["kind"] == "calibref":
+                t.calib_pos = d["orig"] + (pos - d["start"])
+                t.move_calib_ref()
+                return
+            if d["kind"] == "box":
+                t.update_box(d["start"], pos)
+                return
             if d["kind"] in ("bend", "newbend"):
                 routes = t.project["routes"]
                 if d["kind"] == "newbend":
@@ -435,17 +621,26 @@ class BoardView(ZoomView):
             if d["kind"] == "pin":
                 q = d["items"][0].pin
                 q["x"], q["y"] = d["orig"][0][0] + dx, d["orig"][0][1] + dy
+                d["comp"].update_geometry()
             else:
-                for q, (ox, oy) in zip(d["comp"].comp["pins"], d["orig"]):
-                    q["x"], q["y"] = ox + dx, oy + dy
-            d["comp"].update_geometry()
+                for it, orig in d["group"]:
+                    for q, (ox, oy) in zip(it.comp["pins"], orig):
+                        q["x"], q["y"] = ox + dx, oy + dy
+                    it.update_geometry()
             return
         t.last_pos = pos
         t.set_cursor(self, pos)
-        if t.tool == "place":
+        if t.tool == "place" and not t.ghost_placed:
             t.move_ghost(pos)
+        elif t.tool == "calibpkg" and not t.calib_placed:
+            t.calib_pos = pos
+            t.move_calib_ref()
+        elif t.tool == "paste":
+            t.move_paste(pos)
         elif t.tool == "calib":
             t.calib_move(pos)
+        elif t.tool == "free":
+            t.move_free_cursor(pos)
         elif self._pan is None:
             pin, comp = self.hit(e.position())
             if pin:
@@ -455,8 +650,28 @@ class BoardView(ZoomView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        rp = getattr(self, "_rpress", None)
+        if e.button() == Qt.RightButton and rp is not None:
+            self._rpress = None
+            self.right_click(rp[1], rp[2], rp[0])
+            return
         if self.drag:
             d, self.drag = self.drag, None
+            if d["kind"] == "calibref":
+                return
+            if d["kind"] == "calibpan":
+                t = self.tab
+                t.calib_pos = self.mapToScene(e.position().toPoint())
+                t.move_calib_ref()
+                return
+            if d["kind"] == "ghostmove":
+                return
+            if d["kind"] == "ghostpan":       # clic en vacío: lo trae acá
+                self.tab.drop_ghost(self.mapToScene(e.position().toPoint()))
+                return
+            if d["kind"] == "box":
+                self.tab.finish_box(d, self.mapToScene(e.position().toPoint()))
+                return
             if d["moved"]:
                 self.tab.app.push_undo(d["before"])
                 self.tab.changed(scene=False)
@@ -464,10 +679,33 @@ class BoardView(ZoomView):
             return
         super().mouseReleaseEvent(e)
 
+    def right_click(self, pos, gpos, vpos):
+        t = self.tab
+        pin, comp = self.hit(vpos)
+        if t.tool == "free":
+            t.finish_free()
+        elif t.tool in ("place", "calib", "paste", "calibpkg", "net"):
+            t.set_tool("select")
+        elif pin:
+            t.pin_menu(pin.comp, pin.pin, gpos)
+        elif t.route_hit(pos, self.zoom, self.face):
+            t.route_menu(pos, gpos, self.zoom, self.face)
+        elif comp:
+            if not t.is_sel(comp.comp["id"]):
+                t.select(comp.comp["id"])
+            t.comp_menu(comp.comp, gpos, pos)
+        else:
+            t.empty_menu(pos, gpos)
+
     def mouseDoubleClickEvent(self, e):
         t = self.tab
         pin, comp = self.hit(e.position())
         pos = self.mapToScene(e.position().toPoint())
+        if t.tool == "place" and e.button() == Qt.LeftButton:
+            if not t.ghost_placed:
+                t.drop_ghost(pos)
+            t.commit_ghost()
+            return
         if t.tool not in ("select", "net"):
             return
         if pin:
@@ -482,6 +720,8 @@ class BoardView(ZoomView):
     def wheelEvent(self, e):
         d = e.angleDelta().y() or e.angleDelta().x()
         mods = e.modifiers()
+        if self.tab.panel_wheel(d, mods):
+            return
         if mods & Qt.ControlModifier and self.tab.scale_selected(1.0012 ** d):
             return
         if mods & Qt.ShiftModifier and self.tab.rotate_selected(5 if d > 0 else -5):
@@ -494,11 +734,22 @@ class BoardView(ZoomView):
         if k == Qt.Key_Escape:
             if t.tool == "free":
                 t.finish_free()
-            else:
+            elif t.tool == "place" and t.ghost_placed:
+                t.ghost_placed = False
+                t.move_ghost(t.last_pos)
+                t.update_hint()
+            elif t.tool != "select" or t.edit_id:
                 t.set_tool("select")
+                t.close_edit()
+            else:
+                t.select(None)
                 t.set_highlight(None)
         elif k in (Qt.Key_Return, Qt.Key_Enter) and t.tool == "free":
             t.finish_free()
+        elif k in (Qt.Key_Return, Qt.Key_Enter) and t.tool == "calibpkg":
+            t.do_calibrate()
+        elif k in (Qt.Key_Return, Qt.Key_Enter) and t.tool == "place":
+            t.commit_ghost()
         elif k in (Qt.Key_Delete, Qt.Key_Backspace):
             t.delete_selected()
         else:
@@ -790,6 +1041,15 @@ class TemplatePreview(QWidget):
 
 # ===================================================================== pestaña
 
+class OverlayButton(QToolButton):
+    """Botón con una etiqueta encima del mismo tamaño (para texto con colores)."""
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for lbl in self.findChildren(QLabel):
+            lbl.setGeometry(self.rect())
+
+
 class BoardTab(QWidget):
     def __init__(self, app):
         super().__init__()
@@ -798,8 +1058,23 @@ class BoardTab(QWidget):
         self.tool = "select"
         self.current_net = ""
         self.highlight_net = None
-        self.sel_comp = None
+        self.sel_ids = set()            # componentes seleccionados (sel_comp = el principal, el del panel)
+        self._sel_comp = None
         self.sel_pin = None
+        self.place_calib = False        # calibrando con un encapsulado de referencia (herramienta calibpkg)
+        self.calib_item = None          # el encapsulado de referencia (no es un componente)
+        self.calib_pos = QPointF(0, 0)
+        self.calib_placed = False       # ya se dejó la referencia (antes sigue al mouse)
+        self.ghost_placed = False       # colocando: el componente quedó quieto para ajustarlo (antes sigue al mouse)
+        self.ghost_pos = QPointF(0, 0)
+        self.calib_base = None
+        self.pstate = None              # lo último elegido para colocar (tipo, encapsulado, medidas)
+        self.clip = []                  # componentes copiados (relativos a su centro)
+        self.paste_comps = []
+        self.paste_items = []
+        self.box_item = None
+        self.free_cursor = None
+        self.edit_id = None             # componente cuyas medidas se ajustan en el panel
         self.show_ratsnest = True
         self.show_net_names = True
         self.route_geo = []
@@ -823,6 +1098,16 @@ class BoardTab(QWidget):
     def project(self):
         return self.app.project
 
+    @property
+    def sel_comp(self):
+        return self._sel_comp
+
+    @sel_comp.setter
+    def sel_comp(self, cid):
+        """Elegir un solo componente (o ninguno)."""
+        self._sel_comp = cid
+        self.sel_ids = {cid} if cid else set()
+
     # ------------------------------------------------------------ interfaz
     def build(self):
         lay = QVBoxLayout(self)
@@ -830,6 +1115,7 @@ class BoardTab(QWidget):
         tb = QToolBar()
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         lay.addWidget(tb)
+        self.toolbar = tb
 
         def act(text, slot, key=None, tip=None, checkable=False):
             a = QAction(text, self)
@@ -843,12 +1129,13 @@ class BoardTab(QWidget):
                 a.setToolTip(f"{tip} ({key})" if key else tip)
             return a
 
-        tb.addWidget(QLabel(" Ver: "))
+        tb.addWidget(QLabel(" Vista: "))
         g = QActionGroup(self)
         self.a_views = {}
-        for mode, txt, key in (("top", "Superior", "1"), ("bottom", "Inferior", "2"), ("side", "Lado a lado", "3"),
-                               ("both", "Transparencia", "4")):
-            a = act(txt, lambda _=False, m=mode: self.set_view(m), key, checkable=True)
+        for mode, txt, key, tip in (("top", "Sup.", "1", "Cara superior"), ("bottom", "Inf.", "2", "Cara inferior"),
+                                    ("side", "Par", "3", "Las dos caras lado a lado"),
+                                    ("both", "Transparencia", "4", "Las dos caras superpuestas")):
+            a = act(txt, lambda _=False, m=mode: self.set_view(m), key, tip, checkable=True)
             g.addAction(a)
             tb.addAction(a)
             self.a_views[mode] = a
@@ -857,17 +1144,16 @@ class BoardTab(QWidget):
         self.opacity.setRange(0, 100)
         self.opacity.setFixedWidth(100)
         self.opacity.setToolTip("Mezcla entre las dos caras (vista doble faz)")
-        self.op_lbl = QLabel()
-        self.op_lbl.setMinimumWidth(122)
+        self.opacity.sliderMoved.connect(self.show_mix_tip)
+        self.opacity.sliderPressed.connect(lambda: self.show_mix_tip(self.opacity.value()))
         tb.addWidget(self.opacity)
-        tb.addWidget(self.op_lbl)
         self.a_swap = act("⇅", lambda: self.app.set_overlay(swap=True), None,
                           "Invertir caras: cambia cuál lleva el porcentaje de la mezcla")
         tb.addAction(self.a_swap)
+        # miniaturas: sin botón; se esconden arrastrando el divisor a la derecha y vuelven con «◀»
         self.a_minis = act("Miniaturas", lambda: self.set_view(self.view_mode), None,
                            "Las dos caras en chico al costado, mostrando en tiempo real lo que marcás", True)
         self.a_minis.setChecked(True)
-        tb.addAction(self.a_minis)
         tb.addSeparator()
         g = QActionGroup(self)
         g.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
@@ -876,36 +1162,62 @@ class BoardTab(QWidget):
         self.a_net = act("Asignar nodos", lambda: self.set_tool("net"), "N",
                          "Clic en un pin: le asigna el nodo actual · Shift+clic: lo quita · Alt+clic: toma su nodo"
                          " · Ctrl+clic: resalta su nodo", True)
+        # sin botones: seleccionar es lo normal (Esc o clic derecho vuelve) y para asignar nodos se elige uno
+        # en la lista «Nodos» de la derecha
         for a in (self.a_select, self.a_net):
             g.addAction(a)
-            tb.addAction(a)
         self.a_select.setChecked(True)
-        tb.addWidget(QLabel(" Nodo: "))
-        self.net_combo = QComboBox()
-        self.net_combo.setMinimumWidth(130)
-        self.net_combo.setToolTip("Nodo que se asigna al hacer clic en un pin (herramienta Asignar nodos)")
-        tb.addWidget(self.net_combo)
-        tb.addAction(act("+ Nodo", self.new_auto_net, "Ctrl+N",
-                         "Crea el siguiente Nodo-N y lo deja como actual (con nombre: botón «Nuevo» de la lista)"))
+        self.net_combo = QComboBox(self)        # sin mostrar: sigue el nodo actual
+        self.net_combo.hide()
+        # sin botón «+ Nodo»: los nodos se crean en la lista de abajo («Nuevo») o con Ctrl+N
+        act("+ Nodo", self.new_auto_net, "Ctrl+N")
         tb.addSeparator()
-        tb.addAction(act("+ Componente", self.add_component, "A", "Agregar un componente con sus pines"))
-        tb.addAction(act("+ Pines libres", lambda: self.add_component(free=True), "P",
-                         "Crear un grupo de pines marcándolos uno por uno"))
-        tb.addAction(act("Escala…", self.start_calib, "K",
-                         "Clic en dos puntos de distancia conocida (ej. dos pines vecinos de un integrado = 2,54 mm)"))
-        tb.addSeparator()
+        BTN = ('QToolButton{background:#3a3f48; color:#eee; border:1px solid #6a7382; border-radius:4px; padding:3px 10px;\n font-weight:bold} QToolButton:hover{background:#4a515c; border-color:#8a94a5}\n QToolButton:pressed{background:#2e333a} QToolButton::menu-indicator{image:none}')
+        self.a_add = act("+ Componente", lambda: self.add_component(), "A",
+                         "Colocar un componente: arranca con el último tipo, encapsulado y medidas que usaste")
+        add_btn = QToolButton()
+        add_btn.setDefaultAction(self.a_add)
+        add_btn.setStyleSheet(BTN)
+        tb.addWidget(add_btn)
+        tb.addWidget(QLabel("  "))
+        self.a_calib_pkg = act("Con un encapsulado estándar (1206, SOIC, TO-220…)", self.start_calib_pkg,
+                               "Shift+K", "Calzar un encapsulado de medidas conocidas sobre uno de la placa")
+        self.a_calib_2 = act("Midiendo una distancia conocida (2 clics)", self.start_calib, "K",
+                             "Clic en dos puntos de distancia conocida (ej. dos pines vecinos de un integrado = 2,54 mm)")
+        calib_btn = OverlayButton()
+        calib_btn.setText("Calibrar ▾")
+        calib_btn.setToolTip("Calibrar la escala de la placa (px por mm)")
+        calib_btn.setStyleSheet(BTN)
+        # el texto va en una etiqueta encima (para poner «(Sin calibrar)» en rojo); el del botón queda invisible
+        # pero le da el tamaño
+        self.calib_btn = calib_btn
+        self.calib_lbl = QLabel(calib_btn)
+        self.calib_lbl.setAlignment(Qt.AlignCenter)
+        self.calib_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.calib_lbl.setStyleSheet("color:#eee; font-weight:bold; background:transparent")
+        calib_btn.setPopupMode(QToolButton.InstantPopup)
+        cm = QMenu(calib_btn)
+        cm.addAction(self.a_calib_pkg)
+        cm.addAction(self.a_calib_2)
+        calib_btn.setMenu(cm)
+        tb.addWidget(calib_btn)
+        self.update_calib_btn()
         self.a_rats = act("Conexiones", self.toggle_rats, None, "Líneas entre pines del mismo nodo", True)
         self.a_rats.setChecked(True)
         self.a_names = act("Nodos en pines", self.toggle_names, None, "Mostrar en chiquito el nodo de cada pin",
                            True)
         self.a_names.setChecked(True)
-        tb.addAction(self.a_rats)
-        tb.addAction(self.a_names)
-        tb.addAction(act("Ajustar", self.fit_all, "F", "Ver toda la placa"))
-        # hidden shortcuts
-        act("Rotar", lambda: self.on_selected(lambda c: M.rotate_component(c)), "R")
-        act("Espejar", lambda: self.on_selected(lambda c: M.mirror_component(c)), "M")
+        # «Conexiones» y «Nodos en pines» se manejan desde «Capas»; «Ver toda la placa» con F o el clic derecho
+        act("Ajustar", self.fit_all, "F", "Ver toda la placa")
+        # atajos sin botón
+        act("Rotar", lambda: self.rotate_key(), "R")
+        act("Espejar", self.mirror_key, "M")
         act("Duplicar", self.duplicate_selected, "Ctrl+D")
+        act("Copiar", self.copy_sel, "Ctrl+C")
+        act("Cortar", self.cut_sel, "Ctrl+X")
+        act("Pegar", self.paste, "Ctrl+V")
+        act("Seleccionar todo", self.select_all, "Ctrl+A")
+        act("Medidas", self.edit_geometry, "E")
 
         split = QSplitter(Qt.Horizontal)
         lay.addWidget(split, 1)
@@ -927,6 +1239,7 @@ class BoardTab(QWidget):
         self.count_lbl.setStyleSheet("color:#999")
         ll.addWidget(self.count_lbl)
         split.addWidget(left)
+        self.left_panel = left
         # centro
         center = QWidget()
         cl = QVBoxLayout(center)
@@ -935,6 +1248,7 @@ class BoardTab(QWidget):
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("background:#2a2d33; color:#ddd; padding:5px; border-radius:3px")
         cl.addWidget(self.hint)
+        self.hint.hide()          # sin la nota de controles: las acciones están en el clic derecho
         # una sola escena (los mismos componentes) vista desde varias vistas, cada una con su cara de fondo
         self.scene = QGraphicsScene()
         self.scene.setItemIndexMethod(QGraphicsScene.NoIndex)
@@ -955,14 +1269,28 @@ class BoardTab(QWidget):
         self.center_split.addWidget(self.mini_box)
         self.center_split.setStretchFactor(0, 1)
         self.center_split.setSizes([900, 300])
+        self.center_split.setCollapsible(0, False)
+        self.center_split.setCollapsible(1, True)
+        self.center_split.splitterMoved.connect(lambda *_: self.on_minis_moved())
         cl.addWidget(self.center_split, 1)
+        # escondidas las miniaturas (divisor arrastrado a la derecha): un botoncito en el borde las trae
+        self.minis_btn = QToolButton(self.view)
+        self.minis_btn.setText("◀")
+        self.minis_btn.setToolTip("Mostrar las miniaturas de las dos caras")
+        self.minis_btn.setStyleSheet("QToolButton{background:rgba(40,44,52,220); color:#ddd; border:1px solid #5a6270;"
+                                     " border-radius:3px; padding:6px 3px}")
+        self.minis_btn.clicked.connect(self.show_minis)
+        self.minis_btn.hide()
         split.addWidget(center)
         self.view2.hide()
         # derecha: propiedades + nodos
         right = QSplitter(Qt.Vertical)
         props = QGroupBox("Componente seleccionado")
         pl = QVBoxLayout(props)
-        form = QFormLayout()
+        pl.setContentsMargins(4, 6, 4, 4)
+        feat = QGroupBox("Características")
+        form = QFormLayout(feat)
+        form.setContentsMargins(6, 4, 6, 4)
         self.p_ref = QLineEdit()
         self.p_name = QLineEdit()
         self.p_value = QLineEdit()
@@ -984,10 +1312,16 @@ class BoardTab(QWidget):
         form.addRow("Montaje:", self.p_side)
         form.addRow("Tamaño pin:", self.p_size)
         form.addRow("Notas:", self.p_notes)
-        pl.addLayout(form)
-        pinbox = QGroupBox("Pin seleccionado")
+        pl.addWidget(feat)
+        pinbox = QGroupBox("Pines")
         pb = QVBoxLayout(pinbox)
-        row = QHBoxLayout()
+        pb.setContentsMargins(6, 4, 6, 4)
+        self.pin_title = QLabel("Pin seleccionado (ninguno)")
+        self.pin_title.setStyleSheet("color:#bbb")
+        pb.addWidget(self.pin_title)
+        self.pin_row = QWidget()
+        row = QHBoxLayout(self.pin_row)
+        row.setContentsMargins(0, 0, 0, 0)
         self.s_num = QLineEdit()
         self.s_num.setFixedWidth(54)
         self.s_num.setPlaceholderText("Nº")
@@ -1000,13 +1334,13 @@ class BoardTab(QWidget):
         row.addWidget(self.s_num)
         row.addWidget(self.s_name, 1)
         row.addWidget(self.s_net, 1)
-        pb.addLayout(row)
+        pb.addWidget(self.pin_row)
         self.s_info = QLabel()
         self.s_info.setWordWrap(True)
         self.s_info.setStyleSheet("color:#999")
         pb.addWidget(self.s_info)
         self.pinbox = pinbox
-        pl.addWidget(pinbox)
+        pl.addWidget(pinbox, 1)
         self.pins_table = QTableWidget(0, 3)
         self.pins_table.setHorizontalHeaderLabels(["Nº", "Nombre del pin", "Nodo"])
         self.pins_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -1014,17 +1348,22 @@ class BoardTab(QWidget):
         self.pins_table.verticalHeader().hide()
         self.pins_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.pins_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        pl.addWidget(self.pins_table, 1)
-        row = QHBoxLayout()
-        for txt, fn in (("Rotar 90°", lambda: self.on_selected(lambda c: M.rotate_component(c))),
-                        ("Espejar", lambda: self.on_selected(lambda c: M.mirror_component(c))),
-                        ("Duplicar", self.duplicate_selected),
-                        ("Eliminar", self.delete_selected)):
-            b = QPushButton(txt)
-            b.clicked.connect(fn)
-            row.addWidget(b)
-        pl.addLayout(row)
+        pb.addWidget(self.pins_table, 1)
+        # las acciones del componente (dimensiones, rotar, espejar…) están en el clic derecho
+        self.b_clear = QToolButton()
+        self.b_clear.setText("Limpiar pines ▾")
+        self.b_clear.setToolTip("Borrar de una vez los nodos o los nombres de los pines de lo seleccionado")
+        self.b_clear.setPopupMode(QToolButton.InstantPopup)
+        self.b_clear.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.b_clear.setMenu(self.clear_menu(QMenu(self.b_clear)))
+        pb.addWidget(self.b_clear)
         self.props = props
+        self.panel = PlacePanel(self, self.view)
+        self.panel.hide()
+        self.panel.changed.connect(self.on_panel)
+        self.panel.finished.connect(self.close_edit)
+        self.panel.calibrate.connect(self.do_calibrate)
+        self.panel.place.connect(self.commit_ghost)
         right.addWidget(props)
         nets = QGroupBox("Nodos")
         nl = QVBoxLayout(nets)
@@ -1038,6 +1377,7 @@ class BoardTab(QWidget):
             row.addWidget(b)
         nl.addLayout(row)
         right.addWidget(nets)
+        self.props_box, self.nets_box, self.right_split = props, nets, right
         right.setSizes([480, 300])
         right.setMinimumWidth(330)
         split.addWidget(right)
@@ -1063,6 +1403,8 @@ class BoardTab(QWidget):
         self.pins_table.itemChanged.connect(self.on_pin_cell)
         self.pins_table.itemSelectionChanged.connect(self.on_pin_row)
         self.net_list.itemClicked.connect(self.on_net_list)
+        self.net_list.setToolTip("Clic en un nodo: asignarlo haciendo clic en los pines (Esc o clic derecho en la "
+                                 "placa termina) · doble clic: renombrar")
         self.net_list.itemDoubleClicked.connect(lambda _: self.rename_net())
         self.update_hint()
 
@@ -1072,6 +1414,7 @@ class BoardTab(QWidget):
         ("Componentes por montaje", (("TH", "Pasantes (TH)"), ("TOP", "SMD cara superior"),
                                      ("BOTTOM", "SMD cara inferior"))),
         ("Elementos", (("bodies", "Contorno de los componentes"), ("refs", "Referencias y valores"),
+                       ("symbol", "Símbolo (R, C, diodos, transistores…)"),
                        ("pins", "Pines"), ("pin_nums", "Números de pin"), ("net_names", "Nodos en pines"),
                        ("rats", "Conexiones entre pines"), ("bends", "Puntos de quiebre"))),
     )
@@ -1126,6 +1469,8 @@ class BoardTab(QWidget):
         return cands[0] if len(cands) == 1 else f"Otros ({pre})"
 
     def comp_visible(self, c):
+        if self.tool == "calibpkg":         # calibrando: sólo la referencia sobre las fotos
+            return False
         if not self.layer(c["side"]):
             return False
         return self.layers_state().get("kinds", {}).get(self.kind_of(c), True) is not False
@@ -1265,8 +1610,13 @@ class BoardTab(QWidget):
     # ------------------------------------------------------------ actualización
     def refresh(self):
         """Todo desde el proyecto (abrir, deshacer…)."""
-        if self.sel_comp and not M.find_component(self.project, self.sel_comp):
-            self.sel_comp = self.sel_pin = None
+        ids = {c["id"] for c in self.project["components"]}
+        self.sel_ids &= ids
+        if self._sel_comp not in ids:
+            self._sel_comp = next(iter(self.sel_ids), None)
+            self.sel_pin = None
+        if self.edit_id and self.edit_id not in ids:
+            self.close_edit()
         if self.free_comp is not None:
             # después de deshacer, seguir con el componente tal como quedó (o vacío si se deshizo el pin 1)
             found = M.find_component(self.project, self.free_comp["id"])
@@ -1334,12 +1684,75 @@ class BoardTab(QWidget):
         if not self._cursor_timer.isActive():
             self._cursor_timer.start()
 
+    # ---- menú «Vista»: mostrar u ocultar los bloques (la vista principal de la placa siempre queda)
+    BLOCKS = (("toolbar", "Barra de herramientas"), ("left", "Lista de componentes y capas"),
+              ("minis", "Miniaturas de las dos caras"), ("props", "Componente seleccionado"),
+              ("nets", "Nodos"))
+
+    def block_visible(self, key):
+        if key == "minis":
+            return self.a_minis.isChecked() and not (self.center_split.sizes()[1] == 0
+                                                     and self.mini_box.isVisible())
+        return not {"toolbar": self.toolbar, "left": self.left_panel, "props": self.props_box,
+                    "nets": self.nets_box}[key].isHidden()
+
+    def set_block(self, key, on):
+        if key == "minis":
+            if on:
+                self.show_minis()
+            else:
+                w = sum(self.center_split.sizes()) or self.center_split.width()
+                self.center_split.setSizes([w, 0])
+                self.on_minis_moved()
+            return
+        {"toolbar": self.toolbar, "left": self.left_panel, "props": self.props_box,
+         "nets": self.nets_box}[key].setVisible(on)
+        self.right_split.setVisible(not self.props_box.isHidden() or not self.nets_box.isHidden())
+
     def fit_all(self):
         r = self.board_rect()
         self.view.fit(r)
         for v in (self.view2, self.mini_top, self.mini_bot):
             if v.isVisible():
                 v.fit(r) if v.mini else self.on_view_moved(self.view)
+
+    def on_minis_moved(self):
+        """Arrastrar el divisor hasta la derecha esconde las miniaturas."""
+        hidden = self.center_split.sizes()[1] == 0
+        if self.a_minis.isChecked() == hidden:
+            self.a_minis.setChecked(not hidden)
+        self.update_minis_btn()
+
+    def show_minis(self):
+        self.a_minis.setChecked(True)
+        self.mini_box.setVisible(self.view_mode != "side")
+        w = sum(self.center_split.sizes()) or self.center_split.width()
+        self.center_split.setSizes([max(200, w - 300), 300])
+        self.update_minis_btn()
+        for v in (self.mini_top, self.mini_bot):
+            QTimer.singleShot(0, lambda v=v: v.fit(self.board_rect()))
+
+    def update_minis_btn(self):
+        b = getattr(self, "minis_btn", None)
+        if b is None:
+            return
+        off = not self.a_minis.isChecked() or (self.mini_box.isVisible() and self.center_split.sizes()[1] == 0)
+        b.setVisible(off and self.view_mode != "side")
+        if b.isVisible():
+            b.adjustSize()
+            sb = self.view.verticalScrollBar()
+            x = self.view.width() - b.width() - (sb.width() if sb.isVisible() else 0) - 2
+            b.move(max(0, x), max(0, self.view.height() // 2 - b.height() // 2))
+            b.raise_()
+
+    def show_mix_tip(self, v):
+        """Mientras se mueve la barrita de la mezcla, los porcentajes al lado del mouse."""
+        from PySide6.QtGui import QCursor
+        from PySide6.QtWidgets import QToolTip
+        ov = self.project["overlay"]
+        names = {"top": "Sup.", "bottom": "Inf."}
+        other = "bottom" if ov["front"] == "top" else "top"
+        QToolTip.showText(QCursor.pos(), f"{names[ov['front']]} {v} % · {names[other]} {100 - v} %", self.opacity)
 
     def update_images(self):
         r = self.board_rect()
@@ -1352,9 +1765,9 @@ class BoardTab(QWidget):
         self.opacity.blockSignals(False)
         names = {"top": "Sup.", "bottom": "Inf."}
         other = "bottom" if ov["front"] == "top" else "top"
-        self.op_lbl.setText(f" {names[ov['front']]} {ov['mix']} % · {names[other]} {100 - ov['mix']} % ")
-        for w in (self.op_lbl, self.opacity):
-            w.setEnabled(m == "both")
+        self.mix_text = f"{names[ov['front']]} {ov['mix']} % · {names[other]} {100 - ov['mix']} %"
+        self.opacity.setToolTip(f"Mezcla de las dos caras (vista Transparencia): {self.mix_text}")
+        self.opacity.setEnabled(m == "both")
         self.a_swap.setEnabled(m == "both")
         mm = max(r.width(), r.height()) * 0.15
         self.scene.setSceneRect(r.adjusted(-mm, -mm, mm, mm))
@@ -1389,7 +1802,7 @@ class BoardTab(QWidget):
             self.scene.removeItem(it)
         self.ratsnest = []
         self.route_geo = []          # (clave, [puntos de pin a pin])
-        if not self.show_ratsnest and not self.highlight_net:
+        if (not self.show_ratsnest and not self.highlight_net) or self.tool == "calibpkg":
             return
         routes = self.project["routes"]
         for net, pins in M.pins_by_net(self.project).items():
@@ -1552,7 +1965,9 @@ class BoardTab(QWidget):
     def refresh_props(self):
         c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
         self.props.setEnabled(c is not None)
-        self.props.setTitle(f"Componente seleccionado: {c['ref']}" if c else "Componente seleccionado (ninguno)")
+        n = len(self.sel_ids)
+        self.props.setTitle((f"Componente seleccionado: {c['ref']}" + (f"  (+{n - 1} más)" if n > 1 else ""))
+                            if c else "Componente seleccionado (ninguno)")
         widgets = (self.p_ref, self.p_name, self.p_value, self.p_notes, self.p_pkg, self.p_side, self.p_size,
                    self.pins_table)
         for w in widgets:
@@ -1564,7 +1979,7 @@ class BoardTab(QWidget):
             self.p_notes.setText(c["notes"])
             self.p_pkg.setCurrentText(c["package"])
             self.p_side.setCurrentIndex(self.p_side.findData(c["side"]))
-            self.p_size.setValue(c["pin_size"])
+            self.set_psize(c["pin_size"])
             pins = c["pins"]
         else:
             for w in (self.p_ref, self.p_name, self.p_value, self.p_notes):
@@ -1607,12 +2022,12 @@ class BoardTab(QWidget):
 
     def refresh_pin_panel(self):
         comp, pin = M.find_pin(self.project, self.sel_pin) if self.sel_pin else (None, None)
-        self.pinbox.setEnabled(pin is not None)
+        self.pin_row.setEnabled(pin is not None)
         for w in (self.s_num, self.s_name, self.s_net):
             w.blockSignals(True)
         self.s_net.lineEdit().blockSignals(True)
         if pin:
-            self.pinbox.setTitle(f"Pin seleccionado: {comp['ref']}-{pin['num']}")
+            self.pin_title.setText(f"Pin seleccionado: {comp['ref']}-{pin['num']}")
             self.s_num.setText(pin["num"])
             self.s_name.setText(pin["name"])
             self.s_net.clear()
@@ -1625,7 +2040,7 @@ class BoardTab(QWidget):
                                 ("Único pin de este nodo." if pin["net"] else
                                  "Sin nodo. Clic en un pin del dibujo para elegirlo; doble clic para editarlo."))
         else:
-            self.pinbox.setTitle("Pin seleccionado (ninguno)")
+            self.pin_title.setText("Pin seleccionado (ninguno)")
             for w in (self.s_num, self.s_name):
                 w.clear()
             self.s_net.setCurrentText("")
@@ -1668,18 +2083,34 @@ class BoardTab(QWidget):
 
     def update_hint(self):
         txt = {
-            "select": "<b>Seleccionar</b>: arrastrá un componente o un pin. Clic en un pin: sus datos a la "
-                      "derecha · doble clic: editarlo. Arrastrá una conexión para hacerle un quiebre. "
-                      "Ctrl+rueda: tamaño · Shift+rueda: girar · R rota 90° · Supr borra.",
+            "select": "<b>Seleccionar</b>: clic elige · Shift+clic agrega · Ctrl+clic agrega o saca · arrastrar en "
+                      "vacío: recuadro (→ lo que entra completo, ← lo que toca) · arrastrá para mover · "
+                      "Ctrl+C / Ctrl+V / Ctrl+D copiar, pegar, duplicar · E: medidas · R gira · Supr borra · "
+                      "botón del medio o derecho arrastrando: mover la vista · <b>para asignar nodos, clic en uno "
+                      "de la lista «Nodos»</b>.",
             "calib": ("<b>Calibrar escala</b>: hacé clic en el segundo punto (Esc cancela)." if self.calib_start
                       else "<b>Calibrar escala</b>: hacé clic en dos puntos cuya distancia real conozcas, por "
                            "ejemplo los centros de dos pines vecinos de un integrado (2,54 mm) o los bordes de "
                            "la placa."),
-            "net": f"<b>Asignar nodos</b> — nodo actual: <b>{self.current_net or '(ninguno: te pregunta)'}</b>. "
-                   "Clic en un pin: asignar · Shift+clic: quitar · Alt+clic: tomar el nodo del pin · "
-                   "Ctrl+clic: resaltar el nodo. Ctrl+N crea el siguiente Nodo-N.",
-            "place": "<b>Ubicar</b>: hacé clic donde va el componente (Shift+clic deja ubicar otro igual). "
-                     "Ctrl+rueda: agrandar/achicar · Shift+rueda: girar. Clic derecho o Esc cancela.",
+            "net": f"<b>Asignando {self.current_net or '(elegí un nodo en la lista)'}</b>: clic en un pin: "
+                   "asignar · Shift+clic: quitar · Alt+clic: tomar el nodo del pin · Ctrl+clic: resaltar el nodo · "
+                   "otro nodo de la lista: cambiar · <b>Esc o clic derecho: terminar</b>.",
+            "calibpkg": ("<b>Calibrar</b> (referencia, no agrega componentes): andá hasta la zona — rueda: zoom, "
+                         "arrastrar: mover la vista — y hacé clic donde va el encapsulado de referencia."
+                         if not self.calib_placed else
+                         "<b>Calibrar</b>: marcá ◉ Escala (o Giro) en la ventanita y ajustá con la rueda hasta que "
+                         "calcen los pads y el cuerpo (en amarillo); Ctrl+rueda: escala · Shift+rueda o R: giro. "
+                         "Arrastrá la referencia para moverla, en vacío para mover la vista (un clic la trae). "
+                         "«Calibrar» o Enter fija los px/mm. Esc cancela."),
+            "place": ("<b>Ajustar</b>: marcá ◉ un valor en la ventanita (pines, paso, separación, pads, cuerpo, "
+                      "escala, giro) y ajustalo con la rueda hasta que calce en la foto · arrastrá el componente "
+                      "para moverlo, en vacío para mover la vista (un clic lo trae) · <b>Enter, «Colocar» o doble "
+                      "clic lo agrega</b> · Esc: vuelve a seguir al mouse." if self.ghost_placed else
+                      "<b>Ubicar</b>: andá hasta donde va (rueda: zoom, botón del medio o derecho: mover la "
+                      "vista) y hacé clic: queda ahí para ajustarlo. Doble clic lo agrega directo · Shift+clic: "
+                      "agrega y sigue con otro igual · R gira · Esc o clic derecho cancela."),
+            "paste": "<b>Pegar</b>: clic donde va (Shift+clic pega y sigue pegando). R gira · Esc cancela. Los "
+                     "pegados conservan los nodos y salen con referencias nuevas («Limpiar pines» los borra).",
             "free": "<b>Pines libres</b>: hacé clic sobre cada pin en orden (1, 2, 3…). Para terminar: Enter, "
                     "Esc, clic derecho o «Seleccionar» (V). Ctrl+Z deshace el último pin.",
         }[self.tool]
@@ -1695,6 +2126,7 @@ class BoardTab(QWidget):
         self.view2.setVisible(mode == "side")
         self.mini_box.setVisible(self.a_minis.isChecked() and mode != "side")
         self.a_minis.setEnabled(mode != "side")
+        self.update_minis_btn()
         if mode == "side" and not was_side:
             self.pane_split.setSizes([1, 1])
         self.update_images()
@@ -1718,6 +2150,22 @@ class BoardTab(QWidget):
         if self.tool == "place" and tool != "place" and self.ghost:
             self.scene.removeItem(self.ghost)
             self.ghost = None
+        if self.tool == "calibpkg" and tool != "calibpkg":
+            if self.calib_item is not None:
+                self.scene.removeItem(self.calib_item)
+            self.calib_item = None
+        self.place_calib = tool == "calibpkg"
+        if self.tool == "paste" and tool != "paste":
+            for it, _ in self.paste_items:
+                self.scene.removeItem(it)
+            self.paste_items = []
+        if tool != "free" and self.free_cursor is not None:
+            self.scene.removeItem(self.free_cursor)
+            self.free_cursor = None
+        if tool not in ("place", "free", "calibpkg") and self.panel.mode != "edit":
+            self.show_panel(False)
+        if tool != "select" and self.edit_id:
+            self.close_edit()
         if self.tool == "free" and tool != "free" and self.free_comp is not None:
             c, self.free_comp = self.free_comp, None
             if M.find_component(self.project, c["id"]):
@@ -1726,11 +2174,25 @@ class BoardTab(QWidget):
             if self.calib_line:
                 self.scene.removeItem(self.calib_line)
             self.calib_line = self.calib_start = None
+        was = self.tool
+        if was == "net" and tool != "net":         # al terminar de asignar: sacar el resaltado de la lista
+            self.highlight_net = None
+            self.net_list.clearSelection()
+            for it in self.items.values():
+                for pi in it.pins:
+                    pi.update()
+            QTimer.singleShot(0, self.update_ratsnest)
+        if tool != "place" or was != "place":
+            self.ghost_placed = False
         self.tool = tool
+        if "calibpkg" in (was, tool) and was != tool:       # mostrar / ocultar todo lo demás
+            self.apply_visibility()
+            self.update_ratsnest()
         self.a_select.setChecked(tool == "select")
         self.a_net.setChecked(tool == "net")
         for v in self.all_views():
-            v.viewport().setCursor(Qt.CrossCursor if tool in ("place", "free", "net", "calib") else Qt.ArrowCursor)
+            v.viewport().setCursor(Qt.CrossCursor if tool in ("place", "free", "net", "calib", "paste", "calibpkg")
+                                   else Qt.ArrowCursor)
         self.update_hint()
 
     # ---- escala
@@ -1760,8 +2222,8 @@ class BoardTab(QWidget):
             "\n\n¿Cuántos milímetros mide en la realidad?", 2.54, 0.01, 100000, 2)
         self.set_tool("select")
         if ok and d > 1 and mm > 0:
-            self.app.push_undo()
-            self.project["board"]["ppm"] = d / mm
+            self.project["board"]["ppm"] = d / mm      # sin deshacer: la escala queda para todo el proyecto
+            self.app.set_dirty()
             self.app.update_info()
             self.app.images_tab.update_scale_label()
             self.app.status(f"Escala calibrada: {d / mm:.2f} px/mm. Los componentes nuevos usan esta escala; "
@@ -1778,7 +2240,7 @@ class BoardTab(QWidget):
     def scale_selected(self, f):
         if self.tool == "place" and self.ghost_comp:
             M.scale_component(self.ghost_comp, f)
-            self.make_ghost(self.last_pos)
+            self.make_ghost(self.ghost_at())
             return True
         c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
         if not c or self.tool != "select":
@@ -1787,7 +2249,7 @@ class BoardTab(QWidget):
         M.scale_component(c, f)
         self.changed(scene=True, props=False)
         self.p_size.blockSignals(True)
-        self.p_size.setValue(c["pin_size"])
+        self.set_psize(c["pin_size"])
         self.p_size.blockSignals(False)
         ppm = self.app.px_per_mm()
         pins = sorted(c["pins"], key=lambda q: M.natural_key(q["num"]))
@@ -1799,7 +2261,7 @@ class BoardTab(QWidget):
     def rotate_selected(self, deg):
         if self.tool == "place" and self.ghost_comp:
             M.rotate_component(self.ghost_comp, deg)
-            self.make_ghost(self.last_pos)
+            self.make_ghost(self.ghost_at())
             return True
         c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
         if not c or self.tool != "select":
@@ -1825,6 +2287,11 @@ class BoardTab(QWidget):
 
     def select(self, cid, pid=None):
         self.sel_comp, self.sel_pin = cid, pid
+        if self.edit_id and self.edit_id != cid:
+            self.close_edit()
+        self.sel_changed()
+
+    def sel_changed(self):
         for it in self.items.values():
             it.update()
             for p in it.pins:
@@ -1840,24 +2307,594 @@ class BoardTab(QWidget):
     def default_side(self):
         return "BOTTOM" if self.view_mode == "bottom" else self.last_side
 
-    def add_component(self, free=False):
-        dlg = AddComponentDialog(self, self.project, self.app.px_per_mm(), self.default_side())
-        if free:
-            dlg.tpl.setCurrentIndex(dlg.tpl.findData("free"))
-        if not dlg.exec():
+    def update_calib_btn(self):
+        """«Calibrar ▾» y, si todavía no hay ninguna escala, «(Sin calibrar)» en rojo."""
+        ok = bool(self.app.px_per_mm()) if getattr(self, "app", None) and self.app.project else False
+        plain = "Calibrar ▾" if ok else "Calibrar ▾  (Sin calibrar)"
+        if self.calib_btn.text() == plain and self.calib_lbl.text():
             return
-        comp, is_free = dlg.component()
-        self.last_side = comp["side"]
-        if not self.shows(comp):
-            self.set_view("bottom" if comp["side"] == "BOTTOM" else "top")
-        if is_free:
-            self.free_comp = comp
-            self.set_tool("free")
-            self.app.status(f"{comp['ref']}: marcá el pin 1")
+        self.calib_btn.setText(plain)
+        self.calib_btn.setStyleSheet(self.calib_btn.styleSheet().replace("color:#eee", "color:transparent"))
+        self.calib_lbl.setText("Calibrar ▾" if ok else
+                               "Calibrar ▾  <span style='color:#ff5252'>(Sin calibrar)</span>")
+        self.calib_btn.setToolTip("Calibrar la escala de la placa (px por mm)" if ok else
+                                  "Todavía no hay escala: las medidas se ven en píxeles. Calibrá con un encapsulado "
+                                  "conocido o midiendo una distancia para trabajar en mm.")
+        self.calib_lbl.setGeometry(self.calib_btn.rect())
+
+    def len_unit(self):
+        """(px por unidad mostrada, sufijo, decimales): mm si hay escala, si no px."""
+        ppm = self.app.px_per_mm()
+        return (ppm, " mm", 2) if ppm else (1.0, " px", 1)
+
+    def set_psize(self, px):
+        u, suf, dec = self.len_unit()
+        self.p_size.setDecimals(dec)
+        self.p_size.setSuffix(suf)
+        self.p_size.setRange(0.01 if suf == " mm" else 1, 500 / u if suf == " mm" else 500)
+        self.p_size.setSingleStep(0.05 if suf == " mm" else 1)
+        self.p_size.setValue(px / u)
+
+    def get_psize(self, old):
+        """El tamaño de pin en px del panel (si el número mostrado no cambió, queda el que había)."""
+        u, suf, dec = self.len_unit()
+        if abs(self.p_size.value() - round(old / u, dec)) < 10 ** -dec / 2:
+            return old
+        return self.p_size.value() * u
+
+    def guess_ppm(self):
+        """px/mm supuestos mientras no hay escala (como si el ancho de la placa fueran unos 70 pasos de 2,54)."""
+        w = self.project["board"]["w"] or 1600
+        return max(1.0, w / 70 / 2.54)
+
+    def cur_k(self):
+        return self.app.px_per_mm() or self.guess_ppm()
+
+    def load_pstate(self):
+        """Lo último usado para colocar, guardado entre sesiones (las medidas se adaptan a la escala actual)."""
+        if self.pstate is not None:
+            return self.pstate
+        st = None
+        try:
+            raw = QSettings().value("board/place", "")
+            st = json.loads(raw) if raw else None
+        except (ValueError, TypeError):
+            st = None
+        k = self.cur_k()
+        if not st or "gen" not in st:
+            st = {"gen": default_gen(k), "info": {"kind": "Resistencia", "value": "", "name": "", "angle": 0.0}}
+        elif st.get("k"):
+            st["gen"] = P.scale_gen(st["gen"], k / st["k"])
+        self.pstate = st
+        return st
+
+    def save_pstate(self):
+        p = self.panel
+        self.pstate = {"gen": copy.deepcopy(p.gen),
+                       "info": {k: p.info.get(k) for k in ("kind", "value", "name", "angle")}}
+        QSettings().setValue("board/place", json.dumps(dict(self.pstate, k=self.cur_k())))
+        if p.gen.get("tpl") == "matrix":          # la última matriz, para cuando se elige ese tipo
+            QSettings().setValue("board/place_matrix", json.dumps(dict(self.pstate, k=self.cur_k())))
+
+    def last_matrix(self):
+        """(gen, info) de la última matriz de conector usada (o una 2 × 5 de 2,54 mm)."""
+        k = self.cur_k()
+        st = None
+        try:
+            raw = QSettings().value("board/place_matrix", "")
+            st = json.loads(raw) if raw else None
+        except (ValueError, TypeError):
+            st = None
+        if st and st.get("gen", {}).get("tpl") == "matrix":
+            g = P.scale_gen(st["gen"], k / st["k"]) if st.get("k") else st["gen"]
+            info = dict(st.get("info") or {})
         else:
-            self.ghost_comp = comp
+            g = P.gen_from_package("Matriz N × M paso 2,54", k, rows=2, cols=5)
+            info = {}
+        info["kind"] = M.CONN_MATRIX
+        return g, {x: info.get(x, "") for x in ("kind", "value", "name")}
+
+    def kind_prefix(self, kind):
+        return next((k[1] for k in M.KINDS if k[0] == kind), "X")
+
+    def add_component(self, free=False, gen=None, info=None):
+        """Colocar un componente: arranca con lo último usado (tipo, encapsulado, disposición y medidas)."""
+        st = self.load_pstate()
+        g = copy.deepcopy(gen or st["gen"])
+        if free:
+            g["tpl"] = "free"
+        info = dict(st["info"], **(info or {}))
+        info["ref"] = M.next_ref(self.project, self.kind_prefix(info.get("kind")))
+        info["side"] = self.default_side()
+        self.close_edit()
+        self.panel.open("free" if g.get("tpl") == "free" else "place", g, info)
+        self.show_panel(True, window=True)
+        self.on_panel()
+        self.view.setFocus()
+
+    def show_panel(self, on, window=False):
+        """La ventanita de medidas sobre la foto; window: también la ventana con tipo y encapsulado."""
+        self.panel.setVisible(on)
+        if on and window:
+            self.panel.show_window(True)
+
+    def hideEvent(self, e):
+        self.panel.show_window(False)      # al cambiar de pestaña, que no quede la ventana suelta
+        super().hideEvent(e)
+
+    def build_comp(self):
+        """El componente que describe el panel, centrado en (0, 0)."""
+        p = self.panel
+        info, g = p.info, p.gen
+        c = M.new_component(info.get("ref") or "X?", info.get("side", "TH"))
+        c.update(name=info.get("name", ""), value=info.get("value", ""), package=g.get("pkg") or "",
+                 kind=info.get("kind", ""))
+        c["angle"] = info.get("angle", 0.0)
+        P.apply_gen(c, g, origin=(0.0, 0.0))
+        kd = next((k for k in M.KINDS if k[0] == c["kind"]), None)
+        if kd:
+            c["symbol"] = M.kind_symbol(kd[4], len(c["pins"]))
+            if c["symbol"].startswith("Connector_Generic:Conn_01x") and len(c["pins"]) > 60:
+                c["symbol"] = ""          # más de 60: bloque genérico con todos los pines
+            c["pinmap"] = M.default_pinmap(c["symbol"], c["pins"])
+        return c
+
+    def on_panel(self):
+        """Cambió algo en el panel: rearmar el fantasma, el componente de pines libres o el que se edita."""
+        p = self.panel
+        if p.mode == "edit":
+            self.apply_edit()
+            return
+        if p.mode == "calib":
+            QSettings().setValue("board/calib_pkg", p.gen.get("pkg") or "")
+            self.make_calib_ref()
+            return
+        else:
+            self.save_pstate()
+            want = "free" if p.gen.get("tpl") == "free" else "place"
+            if want != p.mode:
+                p.mode = want
+                p.load()
+        if p.mode == "free":
+            info = p.info
+            fc = self.free_comp
+            if self.tool != "free" or fc is None:
+                fc = M.new_component(info.get("ref") or "X?", info.get("side", "TH"))
+                self.free_comp = fc
+                self.set_tool("free")
+                self.app.status(f"{fc['ref']}: marcá el pin 1")
+            fc.update(ref=info.get("ref") or fc["ref"], side=info.get("side", fc["side"]),
+                      name=info.get("name", ""), value=info.get("value", ""), kind=info.get("kind", ""),
+                      pin_size=float(p.gen.get("size") or fc["pin_size"]))
+            kd = next((k for k in M.KINDS if k[0] == fc["kind"]), None)
+            if kd and not kd[4]:
+                fc["symbol"] = ""
+            if M.find_component(self.project, fc["id"]):
+                self.changed()
+            self.move_free_cursor(self.last_pos)
+            return
+        self.ghost_comp = self.build_comp()
+        if not self.shows(self.ghost_comp):
+            self.set_view("bottom" if self.ghost_comp["side"] == "BOTTOM" else "top")
+        if self.tool != "place":
             self.set_tool("place")
-            self.make_ghost(self.view.mapToScene(self.view.viewport().rect().center()))
+            vr = self.view.viewport().rect()
+            if not vr.contains(self.view.mapFromScene(self.last_pos)):
+                self.last_pos = self.view.mapToScene(vr.center())
+        self.make_ghost(self.ghost_at())
+        self.update_hint()
+
+    def move_free_cursor(self, pos):
+        """Muestra el tamaño del próximo pin libre bajo el mouse."""
+        from PySide6.QtWidgets import QGraphicsEllipseItem
+        if self.tool != "free" or self.free_comp is None:
+            return
+        r = self.free_comp["pin_size"] / 2
+        if self.free_cursor is None:
+            self.free_cursor = QGraphicsEllipseItem()
+            pen = QPen(QColor("#FFEB3B"), 1.4, Qt.DashLine)
+            pen.setCosmetic(True)
+            self.free_cursor.setPen(pen)
+            self.free_cursor.setZValue(30)
+            self.free_cursor.setAcceptedMouseButtons(Qt.NoButton)
+            self.scene.addItem(self.free_cursor)
+        self.free_cursor.setRect(QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r))
+
+    def panel_wheel(self, d, mods):
+        """La rueda sobre la placa con el panel abierto: ajusta el valor marcado (◉), la escala o el giro."""
+        p = self.panel
+        if not p.isVisible() or not d:
+            return False
+        if p.mode == "edit" and (self.tool != "select" or not self.edit_id):
+            return False
+        steps = d / 120
+        if mods & Qt.ControlModifier:
+            p.adjust("size" if p.mode == "free" else "scale", steps)
+            return True
+        if mods & Qt.ShiftModifier:
+            if p.mode == "free":
+                return False
+            p.adjust("angle", 5 if d > 0 else -5)
+            return True
+        key = p.target()
+        if key and not mods:
+            p.adjust(key, steps if key != "angle" else (1 if d > 0 else -1))
+            return True
+        return False
+
+    # ---- calibrar con un encapsulado de referencia (no es un componente: sólo fija los px/mm)
+    def start_calib_pkg(self):
+        name = QSettings().value("board/calib_pkg", "") or "Chip 1206"
+        if name not in P.BY_NAME:
+            name = "Chip 1206"
+        g = P.gen_from_package(name, self.cur_k())
+        self.close_edit()
+        self.set_tool("calibpkg")
+        self.panel.open("calib", g, {"kind": "", "ref": "", "value": "", "name": "", "angle": 0.0, "side": "TH"})
+        self.show_panel(True, window=True)
+        vr = self.view.viewport().rect()
+        lp = self.view.mapFromScene(self.last_pos)
+        self.calib_pos = QPointF(self.last_pos) if vr.contains(lp) else self.view.mapToScene(vr.center())
+        self.calib_placed = False
+        self.make_calib_ref()
+        self.update_hint()
+        self.app.status("Calibrar: andá hasta la zona (rueda: zoom, arrastrar: mover la vista) y hacé clic donde "
+                        "va la referencia", 8000)
+        self.view.setFocus()
+
+    def make_calib_ref(self):
+        """Arma (o rearma, si cambió el encapsulado, el tamaño o el giro) la referencia de calibración."""
+        if self.tool != "calibpkg":
+            return
+        self.calib_base = self.build_comp()
+        self.calib_base["ref"] = self.panel.gen.get("pkg") or ""
+        if self.calib_item is not None:
+            self.scene.removeItem(self.calib_item)
+        c = copy.deepcopy(self.calib_base)
+        for q in c["pins"]:
+            q["x"] += self.calib_pos.x()
+            q["y"] += self.calib_pos.y()
+        self.calib_item = ComponentItem(self, c, ghost=True)
+        self.calib_item.setZValue(40)
+        self.scene.addItem(self.calib_item)
+
+    def move_calib_ref(self):
+        it, base = self.calib_item, self.calib_base
+        if it is None or base is None:
+            return
+        for q, q0 in zip(it.comp["pins"], base["pins"]):
+            q["x"], q["y"] = q0["x"] + self.calib_pos.x(), q0["y"] + self.calib_pos.y()
+        it.update_geometry()
+
+    def do_calibrate(self):
+        p = self.panel
+        g = p.gen
+        k, name = g.get("k"), g.get("pkg")
+        if self.tool != "calibpkg":
+            return
+        if not k or not name:
+            self.app.status("Elegí primero un encapsulado de la lista para calibrar", 6000)
+            return
+        old = self.app.px_per_mm()
+        self.project["board"]["ppm"] = k               # sin deshacer: la escala queda para todo el proyecto
+        self.app.set_dirty()
+        self.app.update_info()
+        self.app.images_tab.update_scale_label()
+        msg = f"Escala calibrada con {name}: {k:.2f} px/mm"
+        if old:
+            msg += f" (antes {old:.2f})"
+        self.set_tool("select")
+        self.app.status(msg + ". Las medidas de los componentes ya van en mm.", 10000)
+
+    # ---- medidas de un componente ya ubicado
+    def edit_geometry(self):
+        c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
+        if not c:
+            self.app.status("Elegí un componente para ajustar sus medidas")
+            return
+        if self.tool != "select":
+            self.set_tool("select")
+        if c.get("gen"):
+            g = c["gen"]
+        else:
+            g, _ = P.synth_gen(c)
+        self.edit_id = c["id"]
+        self.panel.open("edit", g, {"ref": c["ref"], "angle": c.get("angle", 0.0), "kind": c.get("kind", "")})
+        self.show_panel(True)
+        self.sel_ids = {c["id"]}
+        self.app.status(f"{c['ref']}: cambiá las medidas en la ventanita (en vivo). Listo o Esc para terminar.")
+
+    def apply_edit(self):
+        c = M.find_component(self.project, self.edit_id) if self.edit_id else None
+        if not c:
+            self.close_edit()
+            return
+        p = self.panel
+        self.app.touch_undo()
+        if not c.get("gen"):
+            g0, center = P.synth_gen(c)
+            P.apply_gen(c, g0, origin=center)
+        P.apply_gen(c, p.gen)
+        if p.gen.get("pkg"):
+            c["package"] = p.gen["pkg"]
+        da = p.info.get("angle", 0.0) - c.get("angle", 0.0)
+        if abs(da) > 1e-6:
+            M.rotate_component(c, da, center=P.frame(c))
+        self.changed(scene=True, props=False)
+
+    def close_edit(self):
+        if self.edit_id or self.panel.mode == "edit":
+            self.edit_id = None
+            self.panel.mode = "place"
+            if self.tool not in ("place", "free"):
+                self.show_panel(False)
+            self.refresh_props()
+
+    # ---- selección múltiple, recuadro, copiar y pegar
+    def is_sel(self, cid):
+        return cid in self.sel_ids
+
+    def selected_comps(self):
+        return [c for c in self.project["components"] if c["id"] in self.sel_ids]
+
+    def set_primary(self, cid):
+        self._sel_comp = cid
+        self.sel_pin = None
+        self.sel_changed()
+
+    def add_sel(self, cid):
+        self.sel_ids.add(cid)
+        self.set_primary(cid)
+
+    def toggle_sel(self, cid):
+        if cid in self.sel_ids:
+            self.sel_ids.discard(cid)
+            self._sel_comp = next(iter(self.sel_ids), None)
+            self.sel_pin = None
+            self.sel_changed()
+        else:
+            self.add_sel(cid)
+
+    def select_many(self, ids, primary=None):
+        self.sel_ids = set(ids)
+        self._sel_comp = primary if primary in self.sel_ids else next(iter(self.sel_ids), None)
+        self.sel_pin = None
+        self.close_edit()
+        self.sel_changed()
+
+    def select_all(self):
+        if self.tool != "select":
+            return
+        ids = [cid for cid, it in self.items.items() if it.isVisible() and self.shows(it.comp)]
+        self.select_many(ids)
+        self.app.status(f"{len(ids)} componentes seleccionados")
+
+    def update_box(self, a, b):
+        if self.box_item is None:
+            self.box_item = QGraphicsRectItem()
+            self.box_item.setZValue(40)
+            self.box_item.setAcceptedMouseButtons(Qt.NoButton)
+            self.scene.addItem(self.box_item)
+        crossing = b.x() < a.x()
+        col = QColor("#81C784") if crossing else QColor("#4FC3F7")
+        pen = QPen(col, 1.2, Qt.DashLine if crossing else Qt.SolidLine)
+        pen.setCosmetic(True)
+        fill = QColor(col)
+        fill.setAlpha(30)
+        self.box_item.setPen(pen)
+        self.box_item.setBrush(fill)
+        self.box_item.setRect(QRectF(a, b).normalized())
+
+    def finish_box(self, d, pos):
+        if self.box_item is not None:
+            self.scene.removeItem(self.box_item)
+            self.box_item = None
+        if not d["moved"]:
+            if not (d["shift"] or d["ctrl"]):
+                self.select(None)
+            return
+        a = d["start"]
+        r = QRectF(a, pos).normalized()
+        crossing = pos.x() < a.x()
+        ids = []
+        for cid, it in self.items.items():
+            if not it.isVisible() or not self.shows(it.comp):
+                continue
+            br = it.rect
+            if (r.intersects(br) if crossing else r.contains(br)):
+                ids.append(cid)
+        sel = set(self.sel_ids)
+        if d["ctrl"]:
+            sel ^= set(ids)
+        elif d["shift"]:
+            sel |= set(ids)
+        else:
+            sel = set(ids)
+        self.select_many(sel, ids[-1] if ids else None)
+        self.app.status(f"{len(sel)} componentes seleccionados" if sel else "Nada seleccionado")
+
+    def group_center(self, comps):
+        xs = [q["x"] for c in comps for q in c["pins"]]
+        ys = [q["y"] for c in comps for q in c["pins"]]
+        if not xs:
+            return 0.0, 0.0
+        return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+
+    def copy_sel(self, quiet=False):
+        comps = self.selected_comps()
+        if not comps:
+            if not quiet:
+                self.app.status("Elegí uno o varios componentes para copiar")
+            return False
+        cx, cy = self.group_center(comps)
+        self.clip = []
+        for c in comps:
+            d = copy.deepcopy(c)
+            for q in d["pins"]:
+                q["x"] -= cx
+                q["y"] -= cy
+            self.clip.append(d)
+        if not quiet:
+            self.app.status(f"Copiado: {', '.join(c['ref'] for c in comps[:8])}"
+                            f"{'…' if len(comps) > 8 else ''}. Ctrl+V para pegar.")
+        return True
+
+    def cut_sel(self):
+        if self.copy_sel():
+            self.delete_selected()
+
+    def paste(self):
+        if not self.clip:
+            self.app.status("No hay nada copiado (Ctrl+C sobre uno o varios componentes)")
+            return
+        self.close_edit()
+        self.paste_comps = copy.deepcopy(self.clip)
+        self.set_tool("paste")
+        vr = self.view.viewport().rect()
+        if not vr.contains(self.view.mapFromScene(self.last_pos)):
+            self.last_pos = self.view.mapToScene(vr.center())
+        self.make_paste_ghost(self.last_pos)
+        self.view.setFocus()
+
+    def make_paste_ghost(self, pos):
+        for it, _ in self.paste_items:
+            self.scene.removeItem(it)
+        self.paste_items = []
+        for c in self.paste_comps:
+            g = copy.deepcopy(c)
+            for q in g["pins"]:
+                q["x"] += pos.x()
+                q["y"] += pos.y()
+            it = ComponentItem(self, g, ghost=True)
+            self.scene.addItem(it)
+            self.paste_items.append((it, c))
+
+    def move_paste(self, pos):
+        for it, c in self.paste_items:
+            for q, q0 in zip(it.comp["pins"], c["pins"]):
+                q["x"], q["y"] = q0["x"] + pos.x(), q0["y"] + pos.y()
+            it.update_geometry()
+
+    def paste_at(self, pos, keep=False):
+        if not self.paste_comps:
+            return
+        self.app.push_undo()
+        new = []
+        for c in self.paste_comps:
+            d = M.clone_component(self.project, c, pos.x(), pos.y())
+            self.project["components"].append(d)
+            new.append(d)
+        self.sel_ids = {d["id"] for d in new}
+        self._sel_comp = new[0]["id"]
+        self.sel_pin = None
+        if keep:
+            self.changed()
+            self.make_paste_ghost(pos)
+        else:
+            self.set_tool("select")
+            self.changed()
+        self.app.status(f"Pegado: {', '.join(d['ref'] for d in new[:8])}{'…' if len(new) > 8 else ''}"
+                        + (" · seguí haciendo clic para pegar más, Esc termina" if keep else ""))
+
+    def clear_menu(self, menu):
+        for txt, what in (("Quitar todos los nodos", "nets"), ("Borrar los nombres de los pines", "names"),
+                          ("Borrar todo (nombres y nodos)", "all")):
+            menu.addAction(txt, lambda w=what: self.clear_pins(w))
+        return menu
+
+    def clear_pins(self, what):
+        """Borra los nodos («nets»), los nombres («names») o las dos cosas («all») de los pines seleccionados."""
+        comps = self.selected_comps()
+        if not comps and self.sel_comp:
+            c = M.find_component(self.project, self.sel_comp)
+            comps = [c] if c else []
+        if not comps:
+            self.app.status("Elegí uno o más componentes para limpiar sus pines")
+            return
+        self.app.push_undo()
+        n = 0
+        for c in comps:
+            for q in c["pins"]:
+                if what in ("nets", "all") and q.get("net"):
+                    q["net"] = ""
+                    n += 1
+                if what in ("names", "all") and q.get("name"):
+                    q["name"] = ""
+                    n += 1
+        self.changed()
+        self.refresh_props()
+        quien = comps[0]["ref"] if len(comps) == 1 else f"{len(comps)} componentes"
+        self.app.status(f"{quien}: {'nodos' if what == 'nets' else 'nombres' if what == 'names' else 'nombres y nodos'}"
+                        f" borrados ({n} cambios). Ctrl+Z lo deshace.")
+
+    def rotate_ask(self):
+        """Girar lo seleccionado (o lo que se está ubicando) una cantidad cualquiera de grados."""
+        from PySide6.QtWidgets import QInputDialog
+        if self.tool not in ("place", "paste", "calibpkg") and not self.selected_comps():
+            self.app.status("Elegí uno o más componentes para girarlos")
+            return
+        last = float(QSettings().value("board/rot_ask", 15.0))
+        deg, ok = QInputDialog.getDouble(self, "Girar", "Grados (positivo = sentido horario):", last, -360, 360, 1)
+        if ok and deg:
+            QSettings().setValue("board/rot_ask", deg)
+            self.rotate_key(deg)
+
+    def rotate_key(self, deg=90):
+        if self.tool in ("place", "calibpkg") and self.panel.isVisible():
+            self.panel.adjust("angle", deg)
+            return
+        if self.tool == "paste":
+            for c in self.paste_comps:
+                M.rotate_component(c, deg, center=(0.0, 0.0))
+            self.make_paste_ghost(self.last_pos)
+            return
+        comps = self.selected_comps()
+        if not comps:
+            return
+        self.app.push_undo()
+        center = self.group_center(comps)
+        for c in comps:
+            M.rotate_component(c, deg, center=center)
+        self.changed()
+        if self.edit_id:
+            self.edit_geometry()
+
+    def mirror_key(self):
+        if self.tool == "paste":
+            for c in self.paste_comps:
+                M.mirror_component(c, 0.0)
+            self.make_paste_ghost(self.last_pos)
+            return
+        comps = self.selected_comps()
+        if not comps:
+            return
+        self.app.push_undo()
+        cx, _ = self.group_center(comps)
+        for c in comps:
+            M.mirror_component(c, cx)
+        self.changed()
+
+    def ghost_at(self):
+        return QPointF(self.ghost_pos) if self.ghost_placed else QPointF(self.last_pos)
+
+    def drop_ghost(self, pos):
+        """Deja quieto el componente que se está ubicando, para ajustarlo sobre la foto."""
+        self.ghost_placed = True
+        self.ghost_pos = QPointF(pos)
+        self.move_ghost(self.ghost_pos)
+        self.update_hint()
+        if self.ghost:
+            self.ghost.update()
+
+    def commit_ghost(self):
+        """Enter / «Colocar» / doble clic: agrega el componente donde quedó y sigue con otro igual."""
+        if self.tool != "place" or not self.ghost_comp:
+            return
+        pos = self.ghost_at()
+        self.ghost_placed = False
+        self.place_at(pos, keep=True)
+        self.move_ghost(self.last_pos)
+        self.update_hint()
         self.view.setFocus()
 
     def make_ghost(self, pos):
@@ -1895,6 +2932,9 @@ class BoardTab(QWidget):
             for q in nxt["pins"]:
                 q["id"] = M.uid()
             self.ghost_comp = nxt
+            if self.panel.isVisible() and self.panel.mode == "place":
+                self.panel.info["ref"] = nxt["ref"]
+                self.panel.ref.setText(nxt["ref"])
             self.sel_comp = c["id"]
             self.changed()
             self.make_ghost(pos)
@@ -1908,6 +2948,8 @@ class BoardTab(QWidget):
         c = self.free_comp
         if c is None:
             return
+        if self.panel.isVisible() and self.panel.mode == "free":
+            c["pin_size"] = float(self.panel.gen.get("size") or c["pin_size"])
         self.app.push_undo()
         if not M.find_component(self.project, c["id"]):
             self.project["components"].append(c)
@@ -1933,23 +2975,21 @@ class BoardTab(QWidget):
         self.changed()
 
     def duplicate_selected(self):
-        c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
-        if not c:
-            return
-        self.app.push_undo()
-        d = M.clone_component(self.project, c, c["pin_size"] * 2, c["pin_size"] * 2)
-        self.project["components"].append(d)
-        self.sel_comp, self.sel_pin = d["id"], None
-        self.changed()
+        if self.copy_sel(quiet=True):
+            self.paste()
 
     def delete_selected(self):
-        c = M.find_component(self.project, self.sel_comp) if self.sel_comp else None
-        if not c:
+        comps = self.selected_comps()
+        if not comps:
             return
         self.app.push_undo()
-        self.project["components"].remove(c)
+        for c in comps:
+            self.project["components"].remove(c)
         self.sel_comp = self.sel_pin = None
+        self.close_edit()
         self.changed()
+        if len(comps) > 1:
+            self.app.status(f"{len(comps)} componentes eliminados (Ctrl+Z para deshacer)")
 
     def delete_pin(self, comp, pin):
         self.app.push_undo()
@@ -1971,11 +3011,14 @@ class BoardTab(QWidget):
         new = {"ref": self.p_ref.text().strip() or c["ref"], "name": self.p_name.text().strip(),
                "value": self.p_value.text().strip(), "package": self.p_pkg.currentText().strip(),
                "side": self.p_side.currentData(), "notes": self.p_notes.text().strip(),
-               "pin_size": self.p_size.value()}
+               "pin_size": self.get_psize(c["pin_size"])}
         if all(c[k] == v for k, v in new.items()):
             return
         self.app.push_undo()
+        size_changed = abs(c["pin_size"] - new["pin_size"]) > 1e-6
         c.update(new)
+        if size_changed and c.get("gen"):
+            P.apply_gen(c, P.set_size(c["gen"], new["pin_size"]))
         self.last_side = c["side"]
         self.changed(props=False)
         self.props.setTitle(f"Componente seleccionado: {c['ref']}")
@@ -2104,12 +3147,18 @@ class BoardTab(QWidget):
             self.app.status(f"Nodo actual: {pin['net']}")
 
     def on_net_list(self, item):
+        """Clic en un nodo de la lista: asignarlo a los pines con clics (otro clic en el mismo: terminar)."""
         net = item.data(Qt.UserRole)
-        if net == self.highlight_net:
-            self.set_highlight(None)
-        else:
-            self.set_highlight(net)
-            self.set_current_net(net)
+        if self.tool == "net" and net == self.current_net:
+            self.set_tool("select")
+            return
+        self.set_current_net(net)
+        self.set_highlight(net)
+        if self.tool != "net":
+            self.set_tool("net")
+        self.update_hint()
+        self.view.setFocus()
+        self.app.status(f"Asignando {net}: clic en cada pin que lo forma · Esc o clic derecho termina")
 
     def selected_net(self):
         it = self.net_list.currentItem()
@@ -2187,7 +3236,13 @@ class BoardTab(QWidget):
         menu.addSeparator()
         acts[menu.addAction("Cambiar número / nombre del pin…")] = ("rename", None)
         acts[menu.addAction("Eliminar este pin")] = ("del", None)
+        menu.addSeparator()
+        cacts = self.comp_actions(menu.addMenu(f"Componente {comp['ref']}"), comp,
+                                  QPointF(pin["x"] + comp["pin_size"] * 1.5, pin["y"]))
         chosen = menu.exec(gpos)
+        if chosen in cacts:
+            cacts[chosen]()
+            return
         if chosen not in acts:
             return
         kind, val = acts[chosen]
@@ -2213,50 +3268,64 @@ class BoardTab(QWidget):
         elif kind == "del":
             self.delete_pin(comp, pin)
 
-    def comp_menu(self, comp, gpos, pos):
-        menu = QMenu(self)
-        menu.addSection(comp["ref"])
-        a_rot = menu.addAction("Rotar 90°\tR")
-        a_mir = menu.addAction("Espejar\tM")
-        a_dup = menu.addAction("Duplicar\tCtrl+D")
-        a_pin = menu.addAction("Agregar un pin aquí")
-        a_side = menu.addMenu("Montaje")
-        sides = {}
+    def comp_actions(self, menu, comp, pos):
+        """Agrega al menú las acciones del componente (con la tecla entre paréntesis); {acción: función}."""
+        n = len(self.sel_ids)
+        acts = {}
+
+        def add(txt, fn):
+            acts[menu.addAction(txt)] = fn
+        if n <= 1:
+            add("Dimensiones (E)", self.edit_geometry)
+        add("Rotar 90° (R)", lambda: self.rotate_key())
+        add("Girar… (Shift + rueda)", self.rotate_ask)
+        add("Espejar (M)", self.mirror_key)
+        menu.addSeparator()
+        add("Copiar (Ctrl+C)", self.copy_sel)
+        add("Cortar (Ctrl+X)", self.cut_sel)
+        add("Duplicar (Ctrl+D)", self.duplicate_selected)
+        if n <= 1:
+            add("Agregar un pin aquí", lambda: self.add_pin_at(comp, pos))
+        self.clear_menu(menu.addMenu("Limpiar pines"))
+        side_menu = menu.addMenu("Montaje")
         for k, txt in M.SIDES:
-            a = a_side.addAction(txt)
+            a = side_menu.addAction(txt)
             a.setCheckable(True)
             a.setChecked(comp["side"] == k)
-            sides[a] = k
+            acts[a] = lambda k=k: self.set_side_sel(comp, k)
         menu.addSeparator()
-        a_del = menu.addAction("Eliminar\tSupr")
+        add("Eliminar (Supr)", self.delete_selected)
+        return acts
+
+    def set_side_sel(self, comp, side):
+        self.app.push_undo()
+        for c in self.selected_comps() or [comp]:
+            c["side"] = side
+        self.changed()
+
+    def comp_menu(self, comp, gpos, pos):
+        menu = QMenu(self)
+        n = len(self.sel_ids)
+        menu.addSection(comp["ref"] if n <= 1 else f"{n} componentes")
+        acts = self.comp_actions(menu, comp, pos)
         chosen = menu.exec(gpos)
-        if chosen == a_rot:
-            self.on_selected(lambda c: M.rotate_component(c))
-        elif chosen == a_mir:
-            self.on_selected(lambda c: M.mirror_component(c))
-        elif chosen == a_dup:
-            self.duplicate_selected()
-        elif chosen == a_pin:
-            self.add_pin_at(comp, pos)
-        elif chosen in sides:
-            self.app.push_undo()
-            comp["side"] = sides[chosen]
-            self.changed()
-        elif chosen == a_del:
-            self.delete_selected()
+        if chosen in acts:
+            acts[chosen]()
 
     def empty_menu(self, pos, gpos):
         menu = QMenu(self)
-        a_add = menu.addAction("Agregar componente aquí…")
-        a_free = menu.addAction("Pines libres…")
+        a_add = menu.addAction("Agregar componente aquí")
+        a_paste = menu.addAction("Pegar aquí (Ctrl+V)") if self.clip else None
         menu.addSeparator()
-        a_fit = menu.addAction("Ver toda la placa\tF")
+        a_fit = menu.addAction("Ver toda la placa (F)")
         chosen = menu.exec(gpos)
         if chosen == a_add:
             self.add_component()
             if self.tool == "place":
                 self.place_at(pos)
-        elif chosen == a_free:
-            self.add_component(free=True)
+        elif chosen is not None and chosen == a_paste:
+            self.paste_comps = copy.deepcopy(self.clip)
+            self.set_tool("paste")
+            self.paste_at(pos)
         elif chosen == a_fit:
             self.view.fit(self.board_rect())

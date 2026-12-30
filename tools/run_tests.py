@@ -25,6 +25,7 @@ TESTS = [
     ("ui_test5.py", True),
     ("ui_test6.py", True),
     ("ui_test7.py", True),
+    ("ui_test8.py", True),
 ]
 SLOW = ["kicad_test.py"]       # lee las 229 bibliotecas de una instalación de KiCad (si la hay)
 

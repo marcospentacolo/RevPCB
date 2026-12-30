@@ -666,9 +666,12 @@ class SchematicTab(QWidget):
         a = self.analysis
         self.checks.clear()
         nets = sorted({n for n, _, _ in a.rats})
-        unplaced = [c for c in self.project["components"] if c["id"] not in self.project["schematic"]["placed"]]
+        unplaced = [c for c in self.project["components"] if c["id"] not in self.project["schematic"]["placed"]
+                    and not M.is_via(c)]
         bad = []
         for c in self.project["components"]:
+            if M.is_via(c):            # las vías no van al esquemático
+                continue
             sym, warn = self.resolver.get(c)
             miss, unused = S.comp_status(c, sym)
             lost = [q for q in unused if q["net"]]

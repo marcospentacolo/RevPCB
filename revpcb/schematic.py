@@ -452,7 +452,7 @@ def auto_place(project, resolver, comps=None, width=360.0, origin=None):
     """Ubica en filas los componentes (o unidades) que todavía no están en el esquemático."""
     sch = project["schematic"]
     todo = [c for c in (comps if comps is not None else M.sorted_components(project))
-            if c["id"] not in sch["placed"] or not sch["placed"][c["id"]]]
+            if (c["id"] not in sch["placed"] or not sch["placed"][c["id"]]) and not M.is_via(c)]
     if not todo:
         return 0
     if origin is None:
