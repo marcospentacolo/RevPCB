@@ -162,8 +162,8 @@ Para publicar una versión con descargas en **Releases**:
 
 ```bash
 # cambiar __version__ en revpcb/__init__.py, hacer commit, y:
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 ---
